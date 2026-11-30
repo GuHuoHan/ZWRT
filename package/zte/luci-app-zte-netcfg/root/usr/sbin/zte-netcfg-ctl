@@ -341,6 +341,35 @@ configure_8021q_pcp() {
 # ---------------------------------------------------------------------------
 
 # Ports this feature has pulled out of br-lan.
+# Check whether a VLAN sub-interface name (e.g. pon.45) is already claimed by
+# another device section in the network configuration.
+#
+# The IPTV feature names its upstream device "<parent>.<vid>" and so does this
+# feature, so both would declare the very same netdev name for the same VLAN
+# on the same parent. netifd creates that name only once, so the second
+# declaration silently breaks one of the two services.
+#
+# The claimed names are read straight from the configuration, so no
+# cross-feature bookkeeping is needed: whoever declares a name owns it and
+# the other one is rejected. Names owned by this feature itself are ignored,
+# because re-applying the same configuration must stay idempotent.
+get_claimed_vlan_subif_names() {
+	local own_sec="${1:-}" out="" sec name
+	for sec in $(uci -q show network 2>/dev/null | awk -F'[.=]' '
+		$3 == "type" {
+			v = $4
+			gsub(/[^a-z0-9]/, "", v)
+			if (v == "8021q") print $2
+		}
+	'); do
+		[ "${sec}" = "${own_sec}" ] && continue
+		name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+		[ -n "${name}" ] || continue
+		out="$(add_unique_word "${out}" "${name}")"
+	done
+	printf '%s' "${out}"
+}
+
 get_netcfg_pulled_ports() {
 	local out="" raw tok
 	raw="$(uci -q get ${NETCFG_UCI}.main._pulled_ports 2>/dev/null || true)"
@@ -648,6 +677,7 @@ emit_status_json() {
 
 apply_netcfg() {
 	local mode enabled br_sec pool sel_pool cur_br_raw saved_specs merged_specs
+	local claimed_vlan_names=""
 	local sel_ports="" remain_ports="" tok rem_cnt raw_sel=""
 	local wan_dev vlan_id vlan_prio reserved_vids rvid
 	local proto username password ipaddr netmask gateway dns peerdns defaultroute metric mtu macaddr
@@ -760,6 +790,13 @@ apply_netcfg() {
 	# --- upstream device (802.1q sub-interface when a VLAN is configured) ---
 	if [ -n "${vlan_id}" ]; then
 		upstream="${wan_dev}.${vlan_id}"
+		# The same VLAN on the same parent may not be claimed twice: the
+		# IPTV feature names its upstream device the very same way, and two
+		# device sections asking for one netdev name break each other.
+		claimed_vlan_names="$(get_claimed_vlan_subif_names ${NET_PREFIX}_dev)"
+		case " ${claimed_vlan_names} " in
+			*" ${upstream} "*) fail_json "VLAN 设备 ${upstream} 已被其他配置占用（IPTV 专网或网络接口页），请为上网业务换一个不同的 VLAN ID" ;;
+		esac
 		uci set network.${NET_PREFIX}_dev='device'
 		uci set network.${NET_PREFIX}_dev.type='8021q'
 		uci set "network.${NET_PREFIX}_dev.ifname=${wan_dev}"

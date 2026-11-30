@@ -183,8 +183,37 @@ get_section_ports() {
 	printf '%s' "${out}"
 }
 
-get_tracked_pulled_ports() {
-	local out="" raw tok
+# Check whether a VLAN sub-interface name (e.g. pon.45) is already claimed by
+# another device section in the network configuration.
+#
+# Two independent features may want the same VLAN on the same parent device.
+# The network settings feature calls its upstream device "<parent>.<vid>" and
+# so does this feature, so both would declare the very same netdev name.
+# netifd would then create that name twice, and the second one either fails
+# or replaces the first, which silently breaks one of the two services.
+#
+# The set of claimed names is read straight from the configuration, so no
+# cross-feature bookkeeping is needed: whoever declares a name owns it, and
+# the other one is rejected. Names owned by this feature itself are ignored,
+# because re-applying the same configuration must stay idempotent.
+get_claimed_vlan_subif_names() {
+	local own_sec="${1:-}" out="" sec name
+	for sec in $(uci -q show network 2>/dev/null | awk -F'[.=]' '
+		$3 == "type" {
+			v = $4
+			gsub(/[^a-z0-9]/, "", v)
+			if (v == "8021q") print $2
+		}
+	'); do
+		[ "${sec}" = "${own_sec}" ] && continue
+		name="$(uci -q get "network.${sec}.name" 2>/dev/null || true)"
+		[ -n "${name}" ] || continue
+		out="$(add_unique_word "${out}" "${name}")"
+	done
+	printf '%s' "${out}"
+}
+
+get_tracked_pulled_ports() {	local out="" raw tok
 	raw="$(uci -q get zte_iptv.main._pulled_ports 2>/dev/null || true)"
 	for tok in ${raw}; do
 		tok="${tok%%:*}"
@@ -738,6 +767,7 @@ apply_config() {
 	local raw_sel sel_ports="" remain_ports="" tok rem_cnt
 	local wan_subif mcast_subif="" table_id
 	local mux_port="" mux_subif="" mux_mcast_subif="" sel_cnt=""
+	local claimed_vlan_names=""
 	local lan_ip="" lan_mask="" lan_cidr="" main_lan_ip main_lan_mask main_lan_cidr=""
 	local auth_type opt60_payload bridge_ipoe
 	local dhcp_en dhcp_start dhcp_limit dhcp_lease custom_dns dns_csv
@@ -961,6 +991,13 @@ apply_config() {
 
 	# Step 3: Upstream 802.1q subinterface(s)
 	wan_subif="${wan_dev}.${vlan_id}"
+	# The same VLAN on the same parent may not be claimed twice: the network
+	# settings feature names its upstream device the very same way, and two
+	# device sections asking for one netdev name break each other.
+	claimed_vlan_names="$(get_claimed_vlan_subif_names zte_iptv_wan_dev)"
+	case " ${claimed_vlan_names} " in
+		*" ${wan_subif} "*) fail_json "VLAN 设备 ${wan_subif} 已被其他配置占用（网络设置或网络接口页），请为 IPTV 专网换一个不同的 VLAN ID" ;;
+	esac
 	uci set network.zte_iptv_wan_dev='device'
 	uci set network.zte_iptv_wan_dev.type='8021q'
 	uci set "network.zte_iptv_wan_dev.ifname=${wan_dev}"
@@ -976,6 +1013,9 @@ apply_config() {
 
 	if [ -n "${mcast_vlan}" ]; then
 		mcast_subif="${wan_dev}.${mcast_vlan}"
+		case " ${claimed_vlan_names} " in
+			*" ${mcast_subif} "*) fail_json "组播 VLAN 设备 ${mcast_subif} 已被网络设置功能占用，请为 IPTV 专网换一个不同的组播 VLAN ID" ;;
+		esac
 		uci set network.zte_iptv_mcast_dev='device'
 		uci set network.zte_iptv_mcast_dev.type='8021q'
 		uci set "network.zte_iptv_mcast_dev.ifname=${wan_dev}"
@@ -1019,6 +1059,10 @@ apply_config() {
 			# working. The kernel diverts tagged frames to this
 			# subinterface before the bridge rx_handler runs, so
 			# br-iptv sees only the IPTV VLAN.
+			claimed_vlan_names="$(get_claimed_vlan_subif_names zte_iptv_lan_dev)"
+			case " ${claimed_vlan_names} " in
+				*" ${mux_subif} "*) fail_json "VLAN 设备 ${mux_subif} 已被其他配置占用，请为 IPTV 专网换一个不同的 VLAN ID 或改选其他复用 LAN 口" ;;
+			esac
 			uci set network.zte_iptv_lan_dev='device'
 			uci set network.zte_iptv_lan_dev.type='8021q'
 			uci set "network.zte_iptv_lan_dev.ifname=${mux_port}"
@@ -1029,6 +1073,10 @@ apply_config() {
 			configure_8021q_pcp zte_iptv_lan_dev "${vlan_prio}"
 			uci add_list "network.zte_iptv_br.ports=${mux_subif}"
 			if [ -n "${mcast_vlan}" ]; then
+				claimed_vlan_names="$(get_claimed_vlan_subif_names zte_iptv_lan_mcast_dev)"
+				case " ${claimed_vlan_names} " in
+					*" ${mux_mcast_subif} "*) fail_json "VLAN 设备 ${mux_mcast_subif} 已被其他配置占用，请为 IPTV 组播换一个不同的 VLAN ID 或改选其他复用 LAN 口" ;;
+				esac
 				uci set network.zte_iptv_lan_mcast_dev='device'
 				uci set network.zte_iptv_lan_mcast_dev.type='8021q'
 				uci set "network.zte_iptv_lan_mcast_dev.ifname=${mux_port}"
