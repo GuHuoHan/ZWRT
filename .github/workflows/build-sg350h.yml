@@ -50,6 +50,9 @@ jobs:
           # IPTV 专网（原 ZWRT 插件）
           CONFIG_PACKAGE_luci-app-zte-iptv=y
           CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn=y
+          # 网络设置：宽带拨号 / 路由器拨号(桥接) / 交换机(DHCP)
+          CONFIG_PACKAGE_luci-app-zte-netcfg=y
+          CONFIG_PACKAGE_luci-i18n-zte-netcfg-zh-cn=y
           # 组播转单播中继（IPTV 页"单播中继"开关的后端）
           CONFIG_PACKAGE_rtp2httpd=y
           CONF

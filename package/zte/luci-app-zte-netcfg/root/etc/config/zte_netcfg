@@ -1,0 +1,33 @@
+config netcfg 'main'
+	# Master switch: 0 = disabled, 1 = enabled
+	option enabled '0'
+	# Mode: onu_dial (broadband dial-up), router_dial (bridge to a downstream
+	# router), switch_dhcp (pure L2 switch with its own DHCP server)
+	option mode 'onu_dial'
+	# --- broadband dial-up (onu_dial) ---
+	option proto 'dhcp'
+	option username ''
+	option password ''
+	option ipaddr ''
+	option netmask '255.255.255.0'
+	option gateway ''
+	option dns ''
+	option peerdns '1'
+	option defaultroute '1'
+	option metric '10'
+	option mtu ''
+	option macaddr ''
+	# --- router bridge (router_dial) ---
+	option bridge_ports ''
+	# --- switch DHCP (switch_dhcp) ---
+	option switch_ports ''
+	option dhcp_type 'dynamic'
+	option dhcp_start '100'
+	option dhcp_limit '100'
+	option dhcp_leasetime '12h'
+	option switch_ipaddr '192.168.88.1'
+	option switch_netmask '255.255.255.0'
+	option static_leases ''
+	# --- common ---
+	option vlan_id ''
+	option vlan_prio ''

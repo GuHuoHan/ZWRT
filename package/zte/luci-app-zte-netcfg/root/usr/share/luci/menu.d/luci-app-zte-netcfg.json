@@ -1,0 +1,13 @@
+{
+	"admin/network/zte-netcfg": {
+		"title": "网络设置",
+		"order": 36,
+		"action": {
+			"type": "view",
+			"path": "zte-netcfg/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-netcfg" ]
+		}
+	}
+}
