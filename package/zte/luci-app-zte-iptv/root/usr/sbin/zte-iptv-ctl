@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # ZTE Dedicated IPTV v2 Orchestrator (luci-app-zte-iptv)
 # Coordinates:
-#   1. Channel & Bridge (ipoe_wan_only / ipoe_route / ipoe_bridge + reversible br-lan port binding)
+#   1. Channel & Bridge (ipoe_wan_only / ipoe_route / ipoe_bridge / ipoe_lan_trunk + reversible br-lan port binding)
 #   2. Pure-fw4 Multicast Proxy (zte-iptv-omcproxy)
 #   3. Dual-Engine Unicast Hub (zte-iptv-msd: msd_lite ring-buffer + FCC + RTSP)
 
@@ -192,13 +192,17 @@ get_tracked_pulled_ports() {
 			out="$(add_unique_word "${out}" "${tok}")"
 		fi
 	done
-	# Crash-recovery: also check any physical LAN ports currently sitting in network.zte_iptv_br
-	raw="$(uci -q get network.zte_iptv_br.ports 2>/dev/null || true)"
-	for tok in ${raw}; do
-		tok="${tok%%:*}"
-		if is_candidate_lan_port "${tok}"; then
-			out="$(add_unique_word "${out}" "${tok}")"
-		fi
+	# Crash-recovery: also check any physical LAN ports currently sitting in
+	# network.zte_iptv_br (plain L2 bridge mode) or network.zte_iptv_mux_br
+	# (single-line VLAN trunk mode).
+	for sec in zte_iptv_br zte_iptv_mux_br; do
+		raw="$(uci -q get network.${sec}.ports 2>/dev/null || true)"
+		for tok in ${raw}; do
+			tok="${tok%%:*}"
+			if is_candidate_lan_port "${tok}"; then
+				out="$(add_unique_word "${out}" "${tok}")"
+			fi
+		done
 	done
 	order_lan_ports "${out}"
 }
@@ -540,7 +544,8 @@ seed_runtime_table_guard() {
 		ip -4 route replace "${lan_cidr}" dev br-iptv scope link src "${lan_ip}" table "${tbl}" 2>/dev/null || true
 	fi
 
-	if [ "${mode}" != "ipoe_bridge" ] && [ "${auth_type}" = "static_unauth" ] && [ -n "${wan_subif}" ] && [ -d "/sys/class/net/${wan_subif}" ]; then
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } && \
+	   [ "${auth_type}" = "static_unauth" ] && [ -n "${wan_subif}" ] && [ -d "/sys/class/net/${wan_subif}" ]; then
 		st_ip="$(uci -q get zte_iptv.main.static_ipaddr 2>/dev/null || echo 10.254.253.2)"
 		st_mask="$(uci -q get zte_iptv.main.static_netmask 2>/dev/null || echo 255.255.255.252)"
 		st_gw="$(uci -q get zte_iptv.main.static_gateway 2>/dev/null || true)"
@@ -725,6 +730,7 @@ teardown_and_restore() {
 
 	cleanup_runtime_routes "${old_tbl}"
 	ip link del br-iptv 2>/dev/null || true
+	ip link del br-mux 2>/dev/null || true
 	reload_system_services 0
 	logger -t zte-iptv "Disabled IPTV channel and restored ports (${restored:-none}) to br-lan"
 	printf '%s' "${restored}"
@@ -737,6 +743,7 @@ apply_config() {
 	local br_sec full_pool cur_br_raw saved_specs merged_specs new_pulled_specs=""
 	local raw_sel sel_ports="" remain_ports="" tok rem_cnt
 	local wan_subif mcast_subif="" table_id
+	local mux_port="" mux_subif="" mux_mcast_subif="" sel_cnt=""
 	local lan_ip="" lan_mask="" lan_cidr="" main_lan_ip main_lan_mask main_lan_cidr=""
 	local auth_type opt60_payload bridge_ipoe
 	local dhcp_en dhcp_start dhcp_limit dhcp_lease custom_dns dns_csv
@@ -760,7 +767,7 @@ apply_config() {
 
 	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
 	case "${mode}" in
-		ipoe_wan_only|ipoe_route|ipoe_bridge) ;;
+		ipoe_wan_only|ipoe_route|ipoe_bridge|ipoe_lan_trunk) ;;
 		*) fail_json "不支持的专网模式: ${mode}" ;;
 	esac
 
@@ -805,6 +812,36 @@ apply_config() {
 	if [ "${mode}" = "ipoe_wan_only" ]; then
 		remain_ports="${full_pool}"
 		sel_ports=""
+	elif [ "${mode}" = "ipoe_lan_trunk" ]; then
+		# Single-line VLAN trunk: exactly one physical LAN port carries
+		# untagged internet traffic and tagged IPTV traffic at the same
+		# time. The port leaves br-lan (a physical port can only be a
+		# member of one bridge) and joins br-mux together with its own
+		# tagged 802.1q subinterface and pon.<VID>.
+		[ -n "${full_pool}" ] || fail_json "br-lan 下未扫描到可用物理 LAN 端口"
+		raw_sel="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
+		for tok in ${raw_sel}; do
+			tok="${tok%%:*}"
+			[ "${tok}" != "${wan_dev}" ] || fail_json "复用端口 ${tok} 与上游父接口 ${wan_dev} 冲突"
+			case " ${full_pool} " in
+				*" ${tok} "*) sel_ports="$(add_unique_word "${sel_ports}" "${tok}")" ;;
+				*) fail_json "端口 ${tok} 不属于 br-lan 物理端口池 (${full_pool})" ;;
+			esac
+		done
+		sel_ports="$(order_lan_ports "${sel_ports}")"
+		sel_cnt="$(count_words "${sel_ports}")"
+		[ "${sel_cnt}" -eq 1 ] || fail_json "单线复用模式需且仅需选择 1 个复用 LAN 口（当前 ${sel_cnt} 个）"
+
+		for tok in ${full_pool}; do
+			case " ${sel_ports} " in
+				*" ${tok} "*) ;;
+				*) remain_ports="$(add_unique_word "${remain_ports}" "${tok}")" ;;
+			esac
+		done
+		rem_cnt="$(count_words "${remain_ports}")"
+		if [ "${rem_cnt}" -lt 1 ]; then
+			fail_json "防锁死保护已拦截：br-lan 至少必须保留 1 个物理 LAN 口（当前总端口: ${full_pool}）"
+		fi
 	else
 		[ -n "${full_pool}" ] || fail_json "br-lan 下未扫描到可用物理 LAN 端口"
 		raw_sel="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
@@ -843,7 +880,8 @@ apply_config() {
 
 	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
 	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
-	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } || \
+	   [ "${bridge_ipoe}" = "1" ]; then
 		if [ "${auth_type}" = "hex" ]; then
 			opt60_payload="$(build_option60_payload_hex || true)"
 			[ -n "${opt60_payload}" ] || fail_json "十六进制 Option 60 格式无效（请输入偶数位十六进制字节，如 0x3c:435443...）"
@@ -917,8 +955,11 @@ apply_config() {
 	uci set "network.zte_iptv_wan_dev.name=${wan_subif}"
 	uci set network.zte_iptv_wan_dev.rpfilter='0'
 	uci set network.zte_iptv_wan_dev.ipv6='0'
-	# Only clone MAC onto pon.<VID> when pon.<VID> itself is the L3 IPoE interface (never in L2 bridge)
-	if [ "${mode}" != "ipoe_bridge" ] && [ -n "${macaddr}" ]; then
+	# Only clone MAC onto pon.<VID> when pon.<VID> itself is the L3 IPoE interface
+	# (never in the L2 bridge or single-line trunk modes, where the STB uses
+	# its own physical MAC).
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } && \
+	   [ -n "${macaddr}" ]; then
 		uci set "network.zte_iptv_wan_dev.macaddr=${macaddr}"
 	fi
 	configure_8021q_pcp zte_iptv_wan_dev "${vlan_prio}"
@@ -935,7 +976,76 @@ apply_config() {
 		configure_8021q_pcp zte_iptv_mcast_dev "${mcast_prio}"
 	fi
 
-	if [ "${mode}" = "ipoe_bridge" ]; then
+	if [ "${mode}" = "ipoe_lan_trunk" ]; then
+		# Topology 4: single-line VLAN trunk on one physical LAN port.
+		#
+		# The very same cable carries untagged internet traffic and tagged
+		# IPTV traffic. That requires the untagged parent port and its own
+		# tagged 802.1q subinterface to sit in one bridge together with
+		# pon.<VID>, because the PON chip's D-13 L2 optical bridge offload
+		# discovers the hardware slot from the bridge membership:
+		#
+		#   br-mux = [ lan1, lan1.<VID>, pon.<VID> ]
+		#             ^untag  ^tagged    ^optical
+		#
+		# The untagged side is handled by the br-lan instance, the tagged
+		# side by br-mux. Keeping both in br-mux as well is what lets the
+		# hardware push the VLAN through without touching the CPU.
+		mux_port="${sel_ports}"
+		mux_subif="${mux_port}.${vlan_id}"
+
+		uci set network.zte_iptv_mux_lan_dev='device'
+		uci set network.zte_iptv_mux_lan_dev.type='8021q'
+		uci set "network.zte_iptv_mux_lan_dev.ifname=${mux_port}"
+		uci set "network.zte_iptv_mux_lan_dev.vid=${vlan_id}"
+		uci set "network.zte_iptv_mux_lan_dev.name=${mux_subif}"
+		uci set network.zte_iptv_mux_lan_dev.rpfilter='0'
+		uci set network.zte_iptv_mux_lan_dev.ipv6='0'
+		configure_8021q_pcp zte_iptv_mux_lan_dev "${vlan_prio}"
+
+		uci set network.zte_iptv_mux_br='device'
+		uci set network.zte_iptv_mux_br.name='br-mux'
+		uci set network.zte_iptv_mux_br.type='bridge'
+		uci set network.zte_iptv_mux_br.igmp_snooping='1'
+		uci set network.zte_iptv_mux_br.bridge_empty='1'
+		uci set network.zte_iptv_mux_br.ipv6='0'
+		uci set network.zte_iptv_mux_br.stp='0'
+		# Untagged parent port: keeps plain internet working on the same
+		# cable while the tagged subinterface carries the IPTV VLAN.
+		uci add_list "network.zte_iptv_mux_br.ports=${mux_port}"
+		uci add_list "network.zte_iptv_mux_br.ports=${mux_subif}"
+		uci add_list "network.zte_iptv_mux_br.ports=${wan_subif}"
+
+		if [ -n "${mcast_vlan}" ]; then
+			mux_mcast_subif="${mux_port}.${mcast_vlan}"
+			uci set network.zte_iptv_mux_lan_mcast_dev='device'
+			uci set network.zte_iptv_mux_lan_mcast_dev.type='8021q'
+			uci set "network.zte_iptv_mux_lan_mcast_dev.ifname=${mux_port}"
+			uci set "network.zte_iptv_mux_lan_mcast_dev.vid=${mcast_vlan}"
+			uci set "network.zte_iptv_mux_lan_mcast_dev.name=${mux_mcast_subif}"
+			uci set network.zte_iptv_mux_lan_mcast_dev.rpfilter='0'
+			uci set network.zte_iptv_mux_lan_mcast_dev.ipv6='0'
+			configure_8021q_pcp zte_iptv_mux_lan_mcast_dev "${mcast_prio}"
+			uci add_list "network.zte_iptv_mux_br.ports=${mux_mcast_subif}"
+			uci add_list "network.zte_iptv_mux_br.ports=${mcast_subif}"
+			# Dual-VLAN loop isolation on the upstream slaves, same policy
+			# as the plain L2 bridge mode.
+			uci set network.zte_iptv_wan_dev.isolate='1'
+			uci set network.zte_iptv_mcast_dev.isolate='1'
+			uci set network.zte_iptv_mcast_dev.learning='0'
+			uci set network.zte_iptv_mcast_dev.unicast_flood='0'
+			uci set network.zte_iptv_mux_lan_mcast_dev.learning='0'
+			uci set network.zte_iptv_mux_lan_mcast_dev.unicast_flood='0'
+		fi
+
+		# proto=none so netifd instantiates br-mux as a pure L2 bridge.
+		uci set network.zte_iptv_mux='interface'
+		uci set network.zte_iptv_mux.proto='none'
+		uci set network.zte_iptv_mux.device='br-mux'
+		uci set network.zte_iptv_mux.auto='1'
+		cleanup_runtime_routes "${table_id}"
+
+	elif [ "${mode}" = "ipoe_bridge" ]; then
 		# Topology 3: L2 Transparent VLAN + Optional Dual-VLAN Multicast Bridge
 		uci set network.zte_iptv_br='device'
 		uci set network.zte_iptv_br.name='br-iptv'
@@ -979,7 +1089,7 @@ apply_config() {
 			uci set network.zte_iptv_lan.auto='1'
 			cleanup_runtime_routes "${table_id}"
 		fi
-	else
+	elif [ "${mode}" = "ipoe_wan_only" ] || [ "${mode}" = "ipoe_route" ]; then
 		# Topology 1 (ipoe_wan_only) & Topology 2 (ipoe_route)
 		uci set network.zte_iptv_wan='interface'
 		uci set "network.zte_iptv_wan.device=${wan_subif}"
@@ -1136,32 +1246,36 @@ apply_config() {
 	uci commit dhcp
 	uci commit firewall
 
-	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } || \
+	   [ "${bridge_ipoe}" = "1" ]; then
 		seed_runtime_table_guard "${table_id}" "${mode}" "${lan_cidr}" "${lan_ip}" "${wan_subif}" "${auth_type}"
 	fi
 
 	reload_system_services "${boot_mode}"
 
-	if [ "${mode}" = "ipoe_bridge" ] && [ -n "${mcast_subif}" ]; then
+	if { [ "${mode}" = "ipoe_bridge" ] || [ "${mode}" = "ipoe_lan_trunk" ]; } && [ -n "${mcast_subif}" ]; then
 		# Mark secondary multicast VLAN slave non-learning so D-13 v2 accelerates unicast VOD/time-shift on wan_subif
+		local mcast_br=br-iptv
 		local wait_brif=15
-		while [ "${wait_brif}" -gt 0 ] && [ ! -d "/sys/class/net/br-iptv/brif/${mcast_subif}" ]; do
+		[ "${mode}" = "ipoe_lan_trunk" ] && mcast_br=br-mux
+		while [ "${wait_brif}" -gt 0 ] && [ ! -d "/sys/class/net/${mcast_br}/brif/${mcast_subif}" ]; do
 			wait_brif=$((wait_brif - 1))
 			sleep 1
 		done
-		[ -w "/sys/class/net/br-iptv/brif/${mcast_subif}/unicast_flood" ] && \
-			echo 0 > "/sys/class/net/br-iptv/brif/${mcast_subif}/unicast_flood" 2>/dev/null || true
-		[ -w "/sys/class/net/br-iptv/brif/${mcast_subif}/learning" ] && \
-			echo 0 > "/sys/class/net/br-iptv/brif/${mcast_subif}/learning" 2>/dev/null || true
+		[ -w "/sys/class/net/${mcast_br}/brif/${mcast_subif}/unicast_flood" ] && \
+			echo 0 > "/sys/class/net/${mcast_br}/brif/${mcast_subif}/unicast_flood" 2>/dev/null || true
+		[ -w "/sys/class/net/${mcast_br}/brif/${mcast_subif}/learning" ] && \
+			echo 0 > "/sys/class/net/${mcast_br}/brif/${mcast_subif}/learning" 2>/dev/null || true
 		command -v bridge >/dev/null 2>&1 && \
 			bridge link set dev "${mcast_subif}" learning off flood off 2>/dev/null || true
 	fi
 
-	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } || \
+	   [ "${bridge_ipoe}" = "1" ]; then
 		seed_runtime_table_guard "${table_id}" "${mode}" "${lan_cidr}" "${lan_ip}" "${wan_subif}" "${auth_type}"
 	fi
 
-	for tok in default "${wan_subif}" "${mcast_subif}" br-iptv; do
+	for tok in default "${wan_subif}" "${mcast_subif}" "${mux_subif}" "${mux_mcast_subif}" br-iptv br-mux; do
 		[ -n "${tok}" ] && [ -w "/proc/sys/net/ipv4/conf/${tok}/rp_filter" ] && \
 			echo 0 > "/proc/sys/net/ipv4/conf/${tok}/rp_filter" 2>/dev/null || true
 	done
@@ -1300,6 +1414,7 @@ emit_status_json() {
 	local enabled mode active="false" br_sec full_pool cur_br_ports pulled_ports wan_dev wan_cands reserved_vids
 	local vlan_id mcast_vlan table_id auth_type bridge_ipoe opt60_prev="" opt60_act=""
 	local briptv_present="false" briptv_up="false" briptv_snooping=0 briptv_members="" briptv_ip_disp=""
+	local brmux_present="false" brmux_up="false" brmux_members="" mux_lan_port=""
 	local p first in_iptv
 	local ipoe_up="false" ipoe_pending="false" ipoe_dev="" ipoe_ip="" ipoe_mask="" ipoe_gw="" ipoe_dns=""
 	local ipoe_uptime=0 ipoe_lease=0 opt121_cnt=0 tbl_route_cnt=0
@@ -1330,7 +1445,9 @@ emit_status_json() {
 	wan_cands="$(discover_wan_candidates)"
 	reserved_vids="$(detect_dsa_reserved_vids)"
 
-	if uci -q get network.zte_iptv_br >/dev/null 2>&1 || uci -q get network.zte_iptv_wan >/dev/null 2>&1; then
+	if uci -q get network.zte_iptv_br >/dev/null 2>&1 || \
+	   uci -q get network.zte_iptv_wan >/dev/null 2>&1 || \
+	   uci -q get network.zte_iptv_mux >/dev/null 2>&1; then
 		active="true"
 	fi
 
@@ -1353,7 +1470,29 @@ emit_status_json() {
 		briptv_members="$(uci -q get network.zte_iptv_br.ports 2>/dev/null || true)"
 	fi
 
-	if [ "${mode}" != "ipoe_bridge" ] || [ "${bridge_ipoe}" = "1" ]; then
+	# br-mux: single-line VLAN trunk bridge (untagged parent port + its
+	# tagged 802.1q subinterface + pon.<VID> in one bridge).
+	mux_lan_port="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
+	mux_lan_port="${mux_lan_port%% *}"
+	if [ -d /sys/class/net/br-mux ]; then
+		brmux_present="true"
+		if [ "$(cat /sys/class/net/br-mux/operstate 2>/dev/null || true)" = "up" ] || \
+		   [ "$(cat /sys/class/net/br-mux/carrier 2>/dev/null || echo 0)" = "1" ]; then
+			brmux_up="true"
+		fi
+		if [ -d /sys/class/net/br-mux/brif ]; then
+			for p in /sys/class/net/br-mux/brif/*; do
+				[ -e "${p}" ] || continue
+				brmux_members="$(add_unique_word "${brmux_members}" "${p##*/}")"
+			done
+		fi
+	fi
+	if [ -z "${brmux_members}" ]; then
+		brmux_members="$(uci -q get network.zte_iptv_mux_br.ports 2>/dev/null || true)"
+	fi
+
+	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } || \
+	   [ "${bridge_ipoe}" = "1" ]; then
 		opt60_prev="$(build_option60_payload_hex 2>/dev/null || true)"
 		opt60_act="$(get_active_opt60_hex 2>/dev/null || true)"
 		[ -n "${opt60_act}" ] || opt60_act="${opt60_prev}"
@@ -1500,6 +1639,11 @@ emit_status_json() {
 	done
 	printf ']},'
 
+	printf '"br_mux":{"present":%s,"up":%s,"mux_lan_port":"%s","ports":' \
+		"${brmux_present}" "${brmux_up}" "$(json_escape "${mux_lan_port}")"
+	emit_json_str_array "${brmux_members}"
+	printf '},'
+
 	printf '"br_iptv":{"present":%s,"up":%s,"igmp_snooping":%d,"ipaddr":"%s","ports":' \
 		"${briptv_present}" "${briptv_up}" "${briptv_snooping}" "$(json_escape "${briptv_ip_disp}")"
 	emit_json_str_array "${briptv_members}"
@@ -1531,35 +1675,12 @@ emit_status_json() {
 	printf '}\n'
 }
 
-# Read-only view of the PON chip D-13 pure-L2 optical bridge offload state.
-# The chip discovers the Linux-side bridge + 802.1q topology on its own and
-# programs the PPU slots itself; this only surfaces what the hardware ended
-# up with, so the IPTV page can show whether the VLAN trunk really got
-# offloaded (and, when it did not, that the operator-side flow table is
-# missing the matching GEM/T-CONT entry).
-emit_l2br_status() {
-	local out
-	out="$(/usr/sbin/zte-ponctl l2br-json 2>/dev/null || true)"
-	case "${out}" in
-		\{*\})
-			printf '{"ok":true,"l2br":%s}\n' "${out}"
-			;;
-		*)
-			printf '{"ok":false,"error":"%s"}\n' \
-				"$(json_escape "无法读取光芯片二层桥接状态：zte-ponctl l2br-json 不可用或未返回 JSON（PON 驱动未就绪？）")"
-			;;
-	esac
-}
-
 cmd="${1:-status}"
 shift || true
 
 case "${cmd}" in
 	status)
 		emit_status_json
-		;;
-	l2br-status)
-		emit_l2br_status
 		;;
 	preview-opt60)
 		hex="$(build_option60_payload_hex 2>/dev/null || true)"
@@ -1630,7 +1751,7 @@ case "${cmd}" in
 		printf '}\n'
 		;;
 	*)
-		printf 'Usage: zte-iptv-ctl {status|l2br-status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}\n' >&2
+		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}\n' >&2
 		exit 1
 		;;
 esac
