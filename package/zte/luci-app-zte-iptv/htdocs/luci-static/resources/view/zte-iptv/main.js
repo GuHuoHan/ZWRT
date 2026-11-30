@@ -434,8 +434,10 @@ return view.extend({
 	statusData: null,
 	navEl: null,
 	bridgeStatusEl: null,
+	l2brStatusEl: null,
 	omcStatusEl: null,
 	msdStatusEl: null,
+	l2brData: null,
 	panelEls: {},
 	bridgeMap: null,
 	omcMap: null,
@@ -467,6 +469,21 @@ return view.extend({
 		});
 	},
 
+	/*
+	 * Read-only view of the PON chip D-13 pure-L2 optical bridge offload.
+	 * The chip discovers the Linux-side bridge/802.1q topology by itself and
+	 * programs the PPU slots on its own; this only reports the outcome, so a
+	 * missing slot can be traced back to either the bridge topology or the
+	 * operator-side GEM/T-CONT flow table.
+	 */
+	fetchL2br: function() {
+		return execIptvCtl('l2br-status').then(function(res) {
+			return (res && res.l2br) ? res.l2br : null;
+		}).catch(function() {
+			return null;
+		});
+	},
+
 	load: function() {
 		ensureStylesheet();
 		if (typeof window !== 'undefined' && window.location && window.location.hash) {
@@ -474,11 +491,13 @@ return view.extend({
 			if (h === 'bridge' || h === 'omcproxy' || h === 'msd')
 				this.activeTab = h;
 		}
+		var self = this;
 		return Promise.all([
 			uci.load('zte_iptv'),
 			uci.load('zte_omcproxy').catch(function() { return null; }),
 			uci.load('zte_msd').catch(function() { return null; }),
-			this.fetchStatus()
+			this.fetchStatus(),
+			this.fetchL2br()
 		]).then(function(res) {
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
@@ -486,6 +505,7 @@ return view.extend({
 				uci.add('zte_omcproxy', 'omcproxy', 'main');
 			if (uci.sections('zte_msd') && !uci.get('zte_msd', 'main'))
 				uci.add('zte_msd', 'msd', 'main');
+			self.l2brData = res[4] || null;
 			return res[3] || {};
 		});
 	},
@@ -811,6 +831,97 @@ return view.extend({
 				])
 			]),
 			this.renderOltHintBar(st)
+		]);
+	},
+
+	/*
+	 * Read-only diagnostic card for the PON chip D-13 pure-L2 optical bridge
+	 * offload. It never touches network config; it only reports what the
+	 * hardware actually programmed, which is the ground truth for whether a
+	 * VLAN trunk really reached the optical side.
+	 */
+	renderL2BridgeCard: function(l2) {
+		var st = this.statusData || {};
+		var supported = Boolean(l2 && l2.supported);
+		var armed = Boolean(l2 && l2.ppu_armed);
+		var vidKey = Boolean(l2 && l2.vid_key_active);
+		var slots = (l2 && Array.isArray(l2.slots)) ? l2.slots : [];
+		var activeCount = (l2 && typeof l2.active_count === 'number') ? l2.active_count : 0;
+
+		var pills = [
+			E('span', { 'class': 'ziptv-pill ziptv-pill-' + (supported ? 'ok' : 'muted') },
+				supported ? _('D-13 卸载可用') : _('D-13 卸载不可用')),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-' + (armed ? 'ok' : 'warn') },
+				armed ? _('PPU 已武装') : _('PPU 待机')),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-info' },
+				_('硬件槽位 %d').format(activeCount)),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-muted' },
+				_('HW FDB %s / %s').format(Number((l2 && l2.fdb_hw_programmed) || 0),
+					Number((l2 && l2.fdb_cache_used) || 0)))
+		];
+
+		var tableNode = slots.length ? E('div', { 'style': 'overflow-x:auto;' }, [
+			E('table', { 'class': 'ziptv-mini-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, _('桥接')),
+					E('th', {}, _('PON 口')),
+					E('th', {}, _('LAN 端口 / VLAN')),
+					E('th', {}, _('UNI → ANI')),
+					E('th', {}, _('GEM / QID')),
+					E('th', {}, _('硬件 FDB'))
+				])]),
+				E('tbody', {}, slots.map(function(s) {
+					var ponLabel = s.pon_ifname || '-';
+					if (s.mcast_ifname)
+						ponLabel += ' + ' + s.mcast_ifname;
+					var uniStr = s.uni_vid ? String(s.uni_vid) : _('无标签');
+					var act = String(s.vlan_act || 'pass').toUpperCase();
+					return E('tr', {}, [
+						E('td', {}, s.bridge || '-'),
+						E('td', {}, ponLabel),
+						E('td', {}, (s.lan_ports || '-') +
+							(s.lan_vid ? (_(' VLAN %s').format(s.lan_vid)) : '')),
+						E('td', {}, uniStr + ' → ' + String(s.wire_vid || '-') + ' (' + act + ')'),
+						E('td', {}, String(s.gem_id || 0) + ' / Q' + String(s.usch_qid || 0)),
+						E('td', {}, String(s.fdb_hw_active || 0) + ' / ' + String(s.fdb_learned || 0))
+					]);
+				}))
+			])
+		]) : E('div', { 'class': 'ziptv-tile-sub' }, _('芯片当前未建立任何二层桥接卸载槽位。'));
+
+		var diag = [];
+		if (!l2) {
+			diag.push(E('div', {}, _('无法读取光芯片二层桥接状态：zte-ponctl l2br-json 未返回结果（PON 驱动未就绪或该平台不支持）。')));
+		} else if (!supported) {
+			diag.push(E('div', {}, _('当前内核未提供 D-13 纯二层光桥卸载接口，单线复用只能依赖 Linux 软件桥接。')));
+		} else if (!slots.length) {
+			diag.push(E('div', {}, _('驱动已就绪但未建立任何槽位：这说明 Linux 侧的桥接 + 802.1q 拓扑未被驱动发现，或运营商侧流表中缺少该 VLAN 对应的 GEM/T-CONT 映射。')));
+			diag.push(E('div', {}, _('当前专网 VLAN：%s · 上游父接口：%s').format(st.vlan_id || '-', st.wan_dev || 'pon')));
+			diag.push(E('div', {}, _('排查顺序：① 确认目标网桥与带 tag 的子接口已建立且 up；② 确认 LAN 侧 tag 子接口与 PON 侧为同一 VID；③ 用 zte-ponctl l2br 与 OMCI 流表核对 GEM/T-CONT 映射。')));
+		} else {
+			diag.push(E('div', {}, _('芯片已在硬件层接管 %d 个二层桥接槽位，VLAN 透传不占用 CPU。').format(slots.length)));
+			diag.push(E('div', {}, _('VID 键表：%s').format(vidKey ? _('已激活') : _('未激活'))));
+		}
+
+		return E('div', { 'class': 'ziptv-status-card' }, [
+			E('div', { 'class': 'ziptv-header' }, [
+				E('div', { 'class': 'ziptv-title-row' }, [
+					E('h3', { 'class': 'ziptv-title' }, _('光芯片二层桥接硬件卸载 (D-13)'))
+				]),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, pills)
+			]),
+			E('div', { 'class': 'ziptv-grid' }, [
+				E('div', { 'class': 'ziptv-tile' }, [
+					E('div', { 'class': 'ziptv-tile-label' }, _('硬件卸载槽位')),
+					E('div', { 'class': 'ziptv-tile-main' },
+						slots.length ? _('芯片侧已建立 %d 个槽位').format(slots.length) : _('无卸载槽位')),
+					E('div', { 'class': 'ziptv-tile-sub' }, [ tableNode ])
+				]),
+				E('div', { 'class': 'ziptv-tile' }, [
+					E('div', { 'class': 'ziptv-tile-label' }, _('诊断要点')),
+					E('div', { 'class': 'ziptv-tile-sub' }, diag)
+				])
+			])
 		]);
 	},
 
@@ -1161,14 +1272,18 @@ return view.extend({
 			if (act && (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA' || act.tagName === 'SELECT'))
 				return Promise.resolve();
 		}
-		return this.fetchStatus().then(function(st) {
+		return Promise.all([ this.fetchStatus(), this.fetchL2br() ]).then(function(res) {
+			var st = res[0];
 			self.statusData = st;
+			self.l2brData = res[1] || null;
 			if (self.lanPortsOpt && st && st.br_lan && Array.isArray(st.br_lan.all_ports))
 				self.lanPortsOpt.updatePortBadges('main', st.br_lan.all_ports);
 			if (self.navEl)
 				dom.content(self.navEl, self.renderTopNavCards(st));
 			if (self.bridgeStatusEl)
 				dom.content(self.bridgeStatusEl, self.renderBridgeStatusCard(st));
+			if (self.l2brStatusEl)
+				dom.content(self.l2brStatusEl, self.renderL2BridgeCard(self.l2brData));
 			if (self.omcStatusEl)
 				dom.content(self.omcStatusEl, self.renderOmcStatusCard(st));
 			if (self.msdStatusEl)
@@ -1727,6 +1842,7 @@ return view.extend({
 		]).then(function(nodes) {
 			self.navEl = E('div', {}, [ self.renderTopNavCards(st) ]);
 			self.bridgeStatusEl = E('div', {}, [ self.renderBridgeStatusCard(st) ]);
+			self.l2brStatusEl = E('div', {}, [ self.renderL2BridgeCard(self.l2brData) ]);
 			self.omcStatusEl = E('div', {}, [ self.renderOmcStatusCard(st) ]);
 			self.msdStatusEl = E('div', {}, [ self.renderMsdStatusCard(st) ]);
 
@@ -1734,6 +1850,7 @@ return view.extend({
 				'class': 'ziptv-panel' + (self.activeTab === 'bridge' ? ' is-active' : '')
 			}, [
 				self.bridgeStatusEl,
+				self.l2brStatusEl,
 				nodes[0],
 				E('div', { 'class': 'cbi-page-actions ziptv-footer' }, [
 					E('button', {

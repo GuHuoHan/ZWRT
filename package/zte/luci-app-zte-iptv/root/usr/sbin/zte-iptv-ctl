@@ -1531,12 +1531,35 @@ emit_status_json() {
 	printf '}\n'
 }
 
+# Read-only view of the PON chip D-13 pure-L2 optical bridge offload state.
+# The chip discovers the Linux-side bridge + 802.1q topology on its own and
+# programs the PPU slots itself; this only surfaces what the hardware ended
+# up with, so the IPTV page can show whether the VLAN trunk really got
+# offloaded (and, when it did not, that the operator-side flow table is
+# missing the matching GEM/T-CONT entry).
+emit_l2br_status() {
+	local out
+	out="$(/usr/sbin/zte-ponctl l2br-json 2>/dev/null || true)"
+	case "${out}" in
+		\{*\})
+			printf '{"ok":true,"l2br":%s}\n' "${out}"
+			;;
+		*)
+			printf '{"ok":false,"error":"%s"}\n' \
+				"$(json_escape "无法读取光芯片二层桥接状态：zte-ponctl l2br-json 不可用或未返回 JSON（PON 驱动未就绪？）")"
+			;;
+	esac
+}
+
 cmd="${1:-status}"
 shift || true
 
 case "${cmd}" in
 	status)
 		emit_status_json
+		;;
+	l2br-status)
+		emit_l2br_status
 		;;
 	preview-opt60)
 		hex="$(build_option60_payload_hex 2>/dev/null || true)"
@@ -1607,7 +1630,7 @@ case "${cmd}" in
 		printf '}\n'
 		;;
 	*)
-		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}\n' >&2
+		printf 'Usage: zte-iptv-ctl {status|l2br-status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}\n' >&2
 		exit 1
 		;;
 esac
