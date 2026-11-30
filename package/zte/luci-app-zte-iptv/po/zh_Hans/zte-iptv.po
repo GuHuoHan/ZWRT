@@ -42,6 +42,90 @@ msgstr "启用并应用单播转换"
 msgid "停用单播转换"
 msgstr "停用单播转换"
 
+msgid "光芯片二层桥接硬件卸载 (D-13)"
+msgstr "光芯片二层桥接硬件卸载 (D-13)"
+
+msgid "D-13 卸载可用"
+msgstr "D-13 卸载可用"
+
+msgid "D-13 卸载不可用"
+msgstr "D-13 卸载不可用"
+
+msgid "PPU 已武装"
+msgstr "PPU 已武装"
+
+msgid "PPU 待机"
+msgstr "PPU 待机"
+
+msgid "硬件槽位 %d"
+msgstr "硬件槽位 %d"
+
+msgid "HW FDB %s / %s"
+msgstr "HW FDB %s / %s"
+
+msgid "硬件卸载槽位"
+msgstr "硬件卸载槽位"
+
+msgid "芯片侧已建立 %d 个槽位"
+msgstr "芯片侧已建立 %d 个槽位"
+
+msgid "无卸载槽位"
+msgstr "无卸载槽位"
+
+msgid "芯片当前未建立任何二层桥接卸载槽位。"
+msgstr "芯片当前未建立任何二层桥接卸载槽位。"
+
+msgid "诊断要点"
+msgstr "诊断要点"
+
+msgid "桥接"
+msgstr "桥接"
+
+msgid "PON 口"
+msgstr "PON 口"
+
+msgid "LAN 端口 / VLAN"
+msgstr "LAN 端口 / VLAN"
+
+msgid "UNI → ANI"
+msgstr "UNI → ANI"
+
+msgid "GEM / QID"
+msgstr "GEM / QID"
+
+msgid "硬件 FDB"
+msgstr "硬件 FDB"
+
+msgid "无标签"
+msgstr "无标签"
+
+msgid " VLAN %s"
+msgstr " VLAN %s"
+
+msgid "无法读取光芯片二层桥接状态：zte-ponctl l2br-json 未返回结果（PON 驱动未就绪或该平台不支持）。"
+msgstr "无法读取光芯片二层桥接状态：zte-ponctl l2br-json 未返回结果（PON 驱动未就绪或该平台不支持）。"
+
+msgid "当前内核未提供 D-13 纯二层光桥卸载接口，单线复用只能依赖 Linux 软件桥接。"
+msgstr "当前内核未提供 D-13 纯二层光桥卸载接口，单线复用只能依赖 Linux 软件桥接。"
+
+msgid "驱动已就绪但未建立任何槽位：这说明 Linux 侧的桥接 + 802.1q 拓扑未被驱动发现，或运营商侧流表中缺少该 VLAN 对应的 GEM/T-CONT 映射。"
+msgstr "驱动已就绪但未建立任何槽位：这说明 Linux 侧的桥接 + 802.1q 拓扑未被驱动发现，或运营商侧流表中缺少该 VLAN 对应的 GEM/T-CONT 映射。"
+
+msgid "当前专网 VLAN：%s · 上游父接口：%s"
+msgstr "当前专网 VLAN：%s · 上游父接口：%s"
+
+msgid "排查顺序：① 确认目标网桥与带 tag 的子接口已建立且 up；② 确认 LAN 侧 tag 子接口与 PON 侧为同一 VID；③ 用 zte-ponctl l2br 与 OMCI 流表核对 GEM/T-CONT 映射。"
+msgstr "排查顺序：① 确认目标网桥与带 tag 的子接口已建立且 up；② 确认 LAN 侧 tag 子接口与 PON 侧为同一 VID；③ 用 zte-ponctl l2br 与 OMCI 流表核对 GEM/T-CONT 映射。"
+
+msgid "芯片已在硬件层接管 %d 个二层桥接槽位，VLAN 透传不占用 CPU。"
+msgstr "芯片已在硬件层接管 %d 个二层桥接槽位，VLAN 透传不占用 CPU。"
+
+msgid "VID 键表：%s"
+msgstr "VID 键表：%s"
+
+msgid "单线复用 VLAN 透传（同一根网线 untagged 上网 + tagged IPTV）"
+msgstr "单线复用 VLAN 透传（同一根网线 untagged 上网 + tagged IPTV）"
+
 msgid "单线复用说明"
 msgstr "单线复用说明"
 
@@ -51,29 +135,26 @@ msgstr "单线复用中"
 msgid "待生效"
 msgstr "待生效"
 
-msgid "等待 br-mux 建立"
-msgstr "等待 br-mux 建立"
+msgid "单线复用模式需至少勾选 1 个复用 LAN 口"
+msgstr "单线复用模式需至少勾选 1 个复用 LAN 口"
 
-msgid "br-mux 成员：%s"
-msgstr "br-mux 成员：%s"
+msgid "单线复用模式需且仅需 1 个复用 LAN 口（当前勾选 %d 个）"
+msgstr "单线复用模式需且仅需 1 个复用 LAN 口（当前勾选 %d 个）"
 
-msgid "单线复用 · %s"
-msgstr "单线复用 · %s"
-
-msgid "untagged：普通上网 · tagged：IPTV 业务 VLAN %s"
-msgstr "untagged：普通上网 · tagged：IPTV 业务 VLAN %s"
+msgid "单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会保留在 br-lan 中继续以 untagged 承载普通上网，同时它的 VLAN 子接口（如 lan1.45）加入 br-iptv 承载 tagged IPTV 业务，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。"
+msgstr "单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会保留在 br-lan 中继续以 untagged 承载普通上网，同时它的 VLAN 子接口（如 lan1.45）加入 br-iptv 承载 tagged IPTV 业务，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。"
 
 msgid "同一根网线：untagged 上网 + tagged IPTV · 硬件卸载接管"
 msgstr "同一根网线：untagged 上网 + tagged IPTV · 硬件卸载接管"
 
-msgid "单线复用 VLAN 透传（同一根网线 untagged 上网 + tagged IPTV）"
-msgstr "单线复用 VLAN 透传（同一根网线 untagged 上网 + tagged IPTV）"
+msgid "untagged：普通上网（复用口保留在 br-lan）· tagged：IPTV 业务 VLAN %s"
+msgstr "untagged：普通上网（复用口保留在 br-lan）· tagged：IPTV 业务 VLAN %s"
 
-msgid "单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会以 untagged 承载普通上网、以 tagged 承载 IPTV 业务 VLAN，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。"
-msgstr "单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会以 untagged 承载普通上网、以 tagged 承载 IPTV 业务 VLAN，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。"
+msgid "br-iptv 成员：%s"
+msgstr "br-iptv 成员：%s"
+
+msgid "D-13 二层光桥硬件卸载接管 VLAN 透传，不占用 CPU"
+msgstr "D-13 二层光桥硬件卸载接管 VLAN 透传，不占用 CPU"
 
 msgid "支持「零抽口纯上游接入」、「IPoE 路由绑定口」、「二层 VLAN 桥接」与「单线复用 VLAN 透传」四种拓扑"
 msgstr "支持「零抽口纯上游接入」、「IPoE 路由绑定口」、「二层 VLAN 桥接」与「单线复用 VLAN 透传」四种拓扑"
-
-msgid "若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」；若机顶盒/下级交换机支持 VLAN tag，可用「单线复用」在同一根网线上同时跑 untagged 上网与 tagged IPTV。"
-msgstr "若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」；若机顶盒/下级交换机支持 VLAN tag，可用「单线复用」在同一根网线上同时跑 untagged 上网与 tagged IPTV。"

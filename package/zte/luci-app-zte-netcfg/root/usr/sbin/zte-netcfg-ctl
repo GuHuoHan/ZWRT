@@ -353,15 +353,70 @@ get_netcfg_pulled_ports() {
 	order_lan_ports "${out}"
 }
 
-# Physical LAN ports that are still owned by br-lan. Ports pulled by IPTV are
-# intentionally absent: they are no longer members of br-lan, so offering them
-# here would let both features drive the same physical socket.
+# Physical LAN ports that are already spoken for by another bridge.
+#
+# The original design made port ownership mutually exclusive without any
+# extra bookkeeping: whoever pulls a port out of br-lan physically removes
+# it, so br-lan's own member list stays the single source of truth and the
+# other script simply stops offering that socket.
+#
+# The IPTV "single-line VLAN trunk" mode deliberately breaks that rule: it
+# keeps the reused physical port INSIDE br-lan (so untagged internet traffic
+# keeps working on the very same cable) and only lends the port's tagged
+# 802.1q sub-interface (lanX.<VID>) to br-iptv. Such a port is still listed
+# in br-lan, so br-lan's member list alone can no longer express that the
+# socket is already shared with another bridge.
+#
+# We therefore reconstruct the missing truth from the topology itself: any
+# bridge other than br-lan that holds a tagged sub-interface of a physical
+# LAN port owns that port. Those ports are excluded from the pool this
+# feature may pick, so both features can never drive the same socket.
+get_ports_reserved_by_other_bridges() {
+	local br_sec="${1:-}" out="" sec ports tok base
+	# Collect the ports of every bridge device that is neither br-lan nor
+	# one of our own bridges.
+	for sec in $(uci -q show network 2>/dev/null | awk -F'[.=]' '
+		$3 == "type" {
+			v = $4
+			gsub(/[^a-z]/, "", v)
+			if (v == "bridge") print $2
+		}
+	'); do
+		[ "${sec}" = "${br_sec}" ] && continue
+		case "${sec}" in
+			"${NET_PREFIX}"*) continue ;;
+		esac
+		ports="$(uci -q get "network.${sec}.ports" 2>/dev/null || true)"
+		for tok in ${ports}; do
+			base="${tok%%:*}"
+			# Only tagged sub-interfaces (lanX.VID) mark a physical port
+			# as owned: a bare physical port in another bridge is already
+			# absent from br-lan and thus never reaches this function.
+			case "${base}" in
+				*.*) ;;
+				*) continue ;;
+			esac
+			base="${base%%.*}"
+			is_candidate_lan_port "${base}" || continue
+			out="$(add_unique_word "${out}" "${base}")"
+		done
+	done
+	printf '%s' "${out}"
+}
+
+# Every physical LAN port this feature may still touch: the members of
+# br-lan plus the ports it pulled out earlier (those must remain selectable
+# so that re-applying the same configuration is idempotent and so that
+# switching to a different port releases the previous one).
+#
+# NOTE: this is the ownership view, not the selectable view. Ports whose
+# tagged sub-interface is lent to another bridge (see
+# get_ports_reserved_by_other_bridges) still belong to br-lan and must
+# therefore stay in br-lan's member list, even though this feature must
+# not pick them.
 get_br_lan_port_pool() {
 	local br_sec="${1:-}" cur_ports pulled out="" tok base
 	cur_ports="$(get_section_ports "${br_sec}")"
-	# Ports this feature already pulled are still ours: they must remain
-	# selectable so that re-applying the same configuration is idempotent and
-	# so that switching to a different port releases the previous one.
 	pulled="$(get_netcfg_pulled_ports)"
 	for tok in ${cur_ports} ${pulled}; do
 		base="${tok%%:*}"
@@ -370,6 +425,25 @@ get_br_lan_port_pool() {
 		fi
 	done
 	order_lan_ports "${out}"
+}
+
+# The subset of get_br_lan_port_pool that this feature is allowed to take
+# over. A port whose tagged 802.1q sub-interface is already lent to another
+# bridge (the IPTV single-line VLAN trunk mode) is shared with that bridge
+# and therefore not offered here: both features must never drive the same
+# physical socket.
+get_selectable_lan_port_pool() {
+	local br_sec="${1:-}" pool reserved out="" tok
+	pool="$(get_br_lan_port_pool "${br_sec}")"
+	reserved="$(get_ports_reserved_by_other_bridges "${br_sec}")"
+	[ -n "${reserved}" ] || { printf '%s' "${pool}"; return 0; }
+	for tok in ${pool}; do
+		case " ${reserved} " in
+			*" ${tok} "*) continue ;;
+		esac
+		out="$(add_unique_word "${out}" "${tok}")"
+	done
+	printf '%s' "${out}"
 }
 
 delete_netcfg_sections() {
@@ -460,7 +534,7 @@ emit_status_json() {
 	br_sec="$(find_br_lan_section || true)"
 	br_lan_ports="$(get_section_ports "${br_sec}")"
 	pulled_ports="$(get_netcfg_pulled_ports)"
-	pool="$(get_br_lan_port_pool "${br_sec}")"
+	pool="$(get_selectable_lan_port_pool "${br_sec}")"
 	wan_dev="$(resolve_upstream_dev)"
 	wan_cands="$(discover_wan_candidates)"
 
@@ -573,7 +647,7 @@ emit_status_json() {
 # ---------------------------------------------------------------------------
 
 apply_netcfg() {
-	local mode enabled br_sec pool cur_br_raw saved_specs merged_specs
+	local mode enabled br_sec pool sel_pool cur_br_raw saved_specs merged_specs
 	local sel_ports="" remain_ports="" tok rem_cnt raw_sel=""
 	local wan_dev vlan_id vlan_prio reserved_vids rvid
 	local proto username password ipaddr netmask gateway dns peerdns defaultroute metric mtu macaddr
@@ -631,15 +705,29 @@ apply_netcfg() {
 	esac
 
 	if [ "${mode}" != "onu_dial" ]; then
+		# Two different views of the same br-lan:
+		#   pool     - what br-lan owns; used to compute what stays in
+		#              br-lan afterwards. A port whose tagged sub-interface
+		#              is lent to another bridge must stay here, otherwise
+		#              that bridge would lose its untagged path.
+		#   sel_pool - what this feature may pick. Ports shared with another
+		#              bridge are excluded so both features never drive the
+		#              same physical socket.
 		pool="$(get_br_lan_port_pool "${br_sec}")"
+		sel_pool="$(get_selectable_lan_port_pool "${br_sec}")"
 		[ -n "${pool}" ] || fail_json "br-lan 下未扫描到可用物理 LAN 端口"
 		for tok in ${raw_sel}; do
 			tok="${tok%%:*}"
 			[ -n "${tok}" ] || continue
 			[ "${tok}" != "${wan_dev}" ] || fail_json "绑定端口 ${tok} 与上游父接口 ${wan_dev} 冲突"
-			case " ${pool} " in
+			case " ${sel_pool} " in
 				*" ${tok} "*) sel_ports="$(add_unique_word "${sel_ports}" "${tok}")" ;;
-				*) fail_json "端口 ${tok} 不属于 br-lan 物理端口池 (${pool})" ;;
+				*)
+					case " ${pool} " in
+						*" ${tok} "*) fail_json "端口 ${tok} 已被其他业务占用（该口的 VLAN 透传已分配给 IPTV 专网），请改选其他 LAN 口" ;;
+						*) fail_json "端口 ${tok} 不属于 br-lan 物理端口池 (${pool})" ;;
+					esac
+					;;
 			esac
 		done
 		sel_ports="$(order_lan_ports "${sel_ports}")"

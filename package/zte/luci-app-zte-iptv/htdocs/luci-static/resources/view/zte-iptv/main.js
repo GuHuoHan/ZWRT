@@ -409,6 +409,14 @@ var CBILanPortMulti = form.Value.extend({
 		var selected = L.toArray(value);
 		var total = Array.isArray(this.portMetaList) ? this.portMetaList.length : 0;
 
+		if (curMode === 'ipoe_lan_trunk') {
+			if (selected.length < 1)
+				return _('单线复用模式需至少勾选 1 个复用 LAN 口');
+			if (selected.length > 1)
+				return _('单线复用模式需且仅需 1 个复用 LAN 口（当前勾选 %d 个）').format(selected.length);
+			return true;
+		}
+
 		if (selected.length < 1)
 			return _('请至少勾选 1 个需要划入 br-iptv 的物理 LAN 口（若不抽离物理口，请在上方切换为「纯上游 IPoE 接入」）');
 		if (total > 0 && selected.length >= total)
@@ -434,8 +442,10 @@ return view.extend({
 	statusData: null,
 	navEl: null,
 	bridgeStatusEl: null,
+	l2brStatusEl: null,
 	omcStatusEl: null,
 	msdStatusEl: null,
+	l2brData: null,
 	panelEls: {},
 	bridgeMap: null,
 	omcMap: null,
@@ -467,6 +477,21 @@ return view.extend({
 		});
 	},
 
+	/*
+	 * Read-only view of the PON chip D-13 pure-L2 optical bridge offload.
+	 * The chip discovers the Linux-side bridge/802.1q topology by itself and
+	 * programs the PPU slots on its own; this only reports the outcome, so a
+	 * missing slot can be traced back to either the bridge topology or the
+	 * operator-side GEM/T-CONT flow table.
+	 */
+	fetchL2br: function() {
+		return execIptvCtl('l2br-status').then(function(res) {
+			return (res && res.l2br) ? res.l2br : null;
+		}).catch(function() {
+			return null;
+		});
+	},
+
 	load: function() {
 		ensureStylesheet();
 		if (typeof window !== 'undefined' && window.location && window.location.hash) {
@@ -474,11 +499,13 @@ return view.extend({
 			if (h === 'bridge' || h === 'omcproxy' || h === 'msd')
 				this.activeTab = h;
 		}
+		var self = this;
 		return Promise.all([
 			uci.load('zte_iptv'),
 			uci.load('zte_omcproxy').catch(function() { return null; }),
 			uci.load('zte_msd').catch(function() { return null; }),
-			this.fetchStatus()
+			this.fetchStatus(),
+			this.fetchL2br()
 		]).then(function(res) {
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
@@ -486,6 +513,7 @@ return view.extend({
 				uci.add('zte_omcproxy', 'omcproxy', 'main');
 			if (uci.sections('zte_msd') && !uci.get('zte_msd', 'main'))
 				uci.add('zte_msd', 'msd', 'main');
+			self.l2brData = res[4] || null;
 			return res[3] || {};
 		});
 	},
@@ -514,7 +542,6 @@ return view.extend({
 		var ipoe = (st && st.ipoe) || {};
 		var brLan = (st && st.br_lan) || {};
 		var brIptv = (st && st.br_iptv) || {};
-		var brMux = (st && st.br_mux) || {};
 		var omc = (st && st.omcproxy) || {};
 		var omcD = omc.daemon || {};
 		var msd = (st && st.msd) || {};
@@ -530,10 +557,10 @@ return view.extend({
 				c1Metric = upVlan + (st.mcast_vlan ? (' + .' + st.mcast_vlan) : '') + ' → br-iptv';
 				c1Desc = _('已抽离 %d 个物理口供机顶盒直连拨号').format(pulledCnt);
 			} else if (mode === 'ipoe_lan_trunk') {
-				var muxPort = brMux.mux_lan_port || '-';
-				c1Tone = brMux.present ? 'ok' : 'warn';
-				c1Badge = brMux.present ? _('单线复用中') : _('待生效');
-				c1Metric = muxPort + ' + ' + upVlan + ' → br-mux';
+				var trunk = (st && st.lan_trunk) || {};
+				c1Tone = brIptv.present ? 'info' : 'warn';
+				c1Badge = brIptv.present ? _('单线复用中') : _('待生效');
+				c1Metric = (trunk.port || '-') + ' + ' + upVlan + ' → br-iptv';
 				c1Desc = _('同一根网线：untagged 上网 + tagged IPTV · 硬件卸载接管');
 			} else if (mode === 'ipoe_wan_only') {
 				c1Tone = ipoe.up ? 'ok' : 'warn';
@@ -738,7 +765,6 @@ return view.extend({
 		var ipoe = (st && st.ipoe) || {};
 		var brLan = (st && st.br_lan) || {};
 		var brIptv = (st && st.br_iptv) || {};
-		var brMux = (st && st.br_mux) || {};
 
 		var allPorts = Array.isArray(brLan.all_ports) ? brLan.all_ports : [];
 		var portChips = allPorts.map(function(p) {
@@ -754,13 +780,13 @@ return view.extend({
 			ipoeMainText = _('专网通道未启用');
 			ipoeSubNodes = [ E('div', {}, _('支持「零抽口纯上游接入」、「IPoE 路由绑定口」、「二层 VLAN 桥接」与「单线复用 VLAN 透传」四种拓扑')) ];
 		} else if (mode === 'ipoe_lan_trunk') {
-			var trunkPort = brMux.mux_lan_port || '-';
-			ipoeMainText = _('单线复用 · %s').format(trunkPort);
+			var trunkS = (st && st.lan_trunk) || {};
+			var trunkPort = trunkS.port || '-';
+			ipoeMainText = trunkPort + ' · ' + (st.wan_dev || 'pon') + '.' + (st.vlan_id || '-');
 			ipoeSubNodes = [
-				E('div', {}, _('untagged：普通上网 · tagged：IPTV 业务 VLAN %s').format(st.vlan_id || '-')),
-				E('div', {}, brMux.present
-					? _('br-mux 成员：%s').format(Array.isArray(brMux.ports) && brMux.ports.length ? brMux.ports.join(', ') : '-')
-					: _('等待 br-mux 建立'))
+				E('div', {}, _('untagged：普通上网（复用口保留在 br-lan）· tagged：IPTV 业务 VLAN %s').format(st.vlan_id || '-')),
+				E('div', {}, _('br-iptv 成员：%s').format(trunkS.subif || '-')),
+				E('div', {}, _('D-13 二层光桥硬件卸载接管 VLAN 透传，不占用 CPU'))
 			];
 		} else if (mode === 'ipoe_bridge' && !st.bridge_router_ipoe) {
 			var bridgeDesc = (st.wan_dev || 'pon') + '.' + (st.vlan_id || '-');
@@ -784,8 +810,8 @@ return view.extend({
 
 		var briptvMembers = Array.isArray(brIptv.ports) && brIptv.ports.length ? brIptv.ports.join(', ') : _('无（全屋共享 br-lan）');
 		var headerBtns = [];
-		if (enabled && (mode !== 'ipoe_bridge' || st.bridge_router_ipoe) &&
-			mode !== 'ipoe_lan_trunk' && st.auth_type !== 'static_unauth') {
+		var isPureL2 = (mode === 'ipoe_bridge' && !st.bridge_router_ipoe) || mode === 'ipoe_lan_trunk';
+		if (enabled && !isPureL2 && st.auth_type !== 'static_unauth') {
 			headerBtns.push(E('button', {
 				'type': 'button',
 				'class': 'btn cbi-button cbi-button-action',
@@ -829,6 +855,97 @@ return view.extend({
 				])
 			]),
 			this.renderOltHintBar(st)
+		]);
+	},
+
+	/*
+	 * Read-only diagnostic card for the PON chip D-13 pure-L2 optical bridge
+	 * offload. It never touches network config; it only reports what the
+	 * hardware actually programmed, which is the ground truth for whether a
+	 * VLAN trunk really reached the optical side.
+	 */
+	renderL2BridgeCard: function(l2) {
+		var st = this.statusData || {};
+		var supported = Boolean(l2 && l2.supported);
+		var armed = Boolean(l2 && l2.ppu_armed);
+		var vidKey = Boolean(l2 && l2.vid_key_active);
+		var slots = (l2 && Array.isArray(l2.slots)) ? l2.slots : [];
+		var activeCount = (l2 && typeof l2.active_count === 'number') ? l2.active_count : 0;
+
+		var pills = [
+			E('span', { 'class': 'ziptv-pill ziptv-pill-' + (supported ? 'ok' : 'muted') },
+				supported ? _('D-13 卸载可用') : _('D-13 卸载不可用')),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-' + (armed ? 'ok' : 'warn') },
+				armed ? _('PPU 已武装') : _('PPU 待机')),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-info' },
+				_('硬件槽位 %d').format(activeCount)),
+			E('span', { 'class': 'ziptv-pill ziptv-pill-muted' },
+				_('HW FDB %s / %s').format(Number((l2 && l2.fdb_hw_programmed) || 0),
+					Number((l2 && l2.fdb_cache_used) || 0)))
+		];
+
+		var tableNode = slots.length ? E('div', { 'style': 'overflow-x:auto;' }, [
+			E('table', { 'class': 'ziptv-mini-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, _('桥接')),
+					E('th', {}, _('PON 口')),
+					E('th', {}, _('LAN 端口 / VLAN')),
+					E('th', {}, _('UNI → ANI')),
+					E('th', {}, _('GEM / QID')),
+					E('th', {}, _('硬件 FDB'))
+				])]),
+				E('tbody', {}, slots.map(function(s) {
+					var ponLabel = s.pon_ifname || '-';
+					if (s.mcast_ifname)
+						ponLabel += ' + ' + s.mcast_ifname;
+					var uniStr = s.uni_vid ? String(s.uni_vid) : _('无标签');
+					var act = String(s.vlan_act || 'pass').toUpperCase();
+					return E('tr', {}, [
+						E('td', {}, s.bridge || '-'),
+						E('td', {}, ponLabel),
+						E('td', {}, (s.lan_ports || '-') +
+							(s.lan_vid ? (_(' VLAN %s').format(s.lan_vid)) : '')),
+						E('td', {}, uniStr + ' → ' + String(s.wire_vid || '-') + ' (' + act + ')'),
+						E('td', {}, String(s.gem_id || 0) + ' / Q' + String(s.usch_qid || 0)),
+						E('td', {}, String(s.fdb_hw_active || 0) + ' / ' + String(s.fdb_learned || 0))
+					]);
+				}))
+			])
+		]) : E('div', { 'class': 'ziptv-tile-sub' }, _('芯片当前未建立任何二层桥接卸载槽位。'));
+
+		var diag = [];
+		if (!l2) {
+			diag.push(E('div', {}, _('无法读取光芯片二层桥接状态：zte-ponctl l2br-json 未返回结果（PON 驱动未就绪或该平台不支持）。')));
+		} else if (!supported) {
+			diag.push(E('div', {}, _('当前内核未提供 D-13 纯二层光桥卸载接口，单线复用只能依赖 Linux 软件桥接。')));
+		} else if (!slots.length) {
+			diag.push(E('div', {}, _('驱动已就绪但未建立任何槽位：这说明 Linux 侧的桥接 + 802.1q 拓扑未被驱动发现，或运营商侧流表中缺少该 VLAN 对应的 GEM/T-CONT 映射。')));
+			diag.push(E('div', {}, _('当前专网 VLAN：%s · 上游父接口：%s').format(st.vlan_id || '-', st.wan_dev || 'pon')));
+			diag.push(E('div', {}, _('排查顺序：① 确认目标网桥与带 tag 的子接口已建立且 up；② 确认 LAN 侧 tag 子接口与 PON 侧为同一 VID；③ 用 zte-ponctl l2br 与 OMCI 流表核对 GEM/T-CONT 映射。')));
+		} else {
+			diag.push(E('div', {}, _('芯片已在硬件层接管 %d 个二层桥接槽位，VLAN 透传不占用 CPU。').format(slots.length)));
+			diag.push(E('div', {}, _('VID 键表：%s').format(vidKey ? _('已激活') : _('未激活'))));
+		}
+
+		return E('div', { 'class': 'ziptv-status-card' }, [
+			E('div', { 'class': 'ziptv-header' }, [
+				E('div', { 'class': 'ziptv-title-row' }, [
+					E('h3', { 'class': 'ziptv-title' }, _('光芯片二层桥接硬件卸载 (D-13)'))
+				]),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, pills)
+			]),
+			E('div', { 'class': 'ziptv-grid' }, [
+				E('div', { 'class': 'ziptv-tile' }, [
+					E('div', { 'class': 'ziptv-tile-label' }, _('硬件卸载槽位')),
+					E('div', { 'class': 'ziptv-tile-main' },
+						slots.length ? _('芯片侧已建立 %d 个槽位').format(slots.length) : _('无卸载槽位')),
+					E('div', { 'class': 'ziptv-tile-sub' }, [ tableNode ])
+				]),
+				E('div', { 'class': 'ziptv-tile' }, [
+					E('div', { 'class': 'ziptv-tile-label' }, _('诊断要点')),
+					E('div', { 'class': 'ziptv-tile-sub' }, diag)
+				])
+			])
 		]);
 	},
 
@@ -1179,14 +1296,18 @@ return view.extend({
 			if (act && (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA' || act.tagName === 'SELECT'))
 				return Promise.resolve();
 		}
-		return this.fetchStatus().then(function(st) {
+		return Promise.all([ this.fetchStatus(), this.fetchL2br() ]).then(function(res) {
+			var st = res[0];
 			self.statusData = st;
+			self.l2brData = res[1] || null;
 			if (self.lanPortsOpt && st && st.br_lan && Array.isArray(st.br_lan.all_ports))
 				self.lanPortsOpt.updatePortBadges('main', st.br_lan.all_ports);
 			if (self.navEl)
 				dom.content(self.navEl, self.renderTopNavCards(st));
 			if (self.bridgeStatusEl)
 				dom.content(self.bridgeStatusEl, self.renderBridgeStatusCard(st));
+			if (self.l2brStatusEl)
+				dom.content(self.l2brStatusEl, self.renderL2BridgeCard(self.l2brData));
 			if (self.omcStatusEl)
 				dom.content(self.omcStatusEl, self.renderOmcStatusCard(st));
 			if (self.msdStatusEl)
@@ -1336,7 +1457,7 @@ return view.extend({
 
 		var o;
 		o = s.taboption('basic', form.ListValue, 'mode', _('专网接入拓扑模式'),
-			_('若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」；若机顶盒/下级交换机支持 VLAN tag，可用「单线复用」在同一根网线上同时跑 untagged 上网与 tagged IPTV。'));
+			_('若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」。'));
 		o.value('ipoe_wan_only', _('纯上游 IPoE / 组播接入（不抽离物理 LAN 口，100% 保留于 br-lan）'));
 		o.value('ipoe_route', _('IPoE 路由拨号 + br-iptv 物理口绑定（独立专网子网 + 策略路由）'));
 		o.value('ipoe_bridge', _('IPoE / 组播二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
@@ -1395,19 +1516,13 @@ return view.extend({
 		o.depends('mode', 'ipoe_lan_trunk');
 		this.lanPortsOpt = o;
 
-		/*
-		 * The port picker above is shared by all three binding modes.
-		 * Single-line VLAN trunk is restricted to exactly one port, so it
-		 * gets its own note that only shows up in that mode.
-		 */
 		o = s.taboption('basic', form.DummyValue, '_lan_trunk_note', _('单线复用说明'));
 		o.rawhtml = true;
 		o.depends('mode', 'ipoe_lan_trunk');
 		o.cfgvalue = function() {
 			return E('div', { 'style': 'padding:8px 12px;border-radius:6px;background:rgba(37,99,235,0.08);font-size:13px;' },
-				_('单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会以 untagged 承载普通上网、以 tagged 承载 IPTV 业务 VLAN，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。'));
+				_('单线复用模式下，上面的端口选择需且仅需勾选 1 个。该物理口会保留在 br-lan 中继续以 untagged 承载普通上网，同时它的 VLAN 子接口（如 lan1.45）加入 br-iptv 承载 tagged IPTV 业务，两种流量共用同一根网线；光芯片的 D-13 二层光桥硬件卸载可直接接管这段 VLAN 透传，不占用 CPU。'));
 		};
-
 
 		o = s.taboption('basic', form.Flag, 'bridge_router_ipoe', _('桥接同时启用路由器旁路 IPoE 拨号'),
 			_('开启后，除了绑定口下挂机顶盒直连二层透传外，路由器自身也会在 br-iptv 上按「IPoE 认证」页填写的 Option 60 参数获取专网 IP（进 108 路由表 + 独立防火墙隔离域），实现机顶盒看电视与全屋 FCC/RTSP 单播转换兼得。'));
@@ -1761,6 +1876,7 @@ return view.extend({
 		]).then(function(nodes) {
 			self.navEl = E('div', {}, [ self.renderTopNavCards(st) ]);
 			self.bridgeStatusEl = E('div', {}, [ self.renderBridgeStatusCard(st) ]);
+			self.l2brStatusEl = E('div', {}, [ self.renderL2BridgeCard(self.l2brData) ]);
 			self.omcStatusEl = E('div', {}, [ self.renderOmcStatusCard(st) ]);
 			self.msdStatusEl = E('div', {}, [ self.renderMsdStatusCard(st) ]);
 
@@ -1768,6 +1884,7 @@ return view.extend({
 				'class': 'ziptv-panel' + (self.activeTab === 'bridge' ? ' is-active' : '')
 			}, [
 				self.bridgeStatusEl,
+				self.l2brStatusEl,
 				nodes[0],
 				E('div', { 'class': 'cbi-page-actions ziptv-footer' }, [
 					E('button', {
