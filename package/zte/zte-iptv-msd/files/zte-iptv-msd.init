@@ -63,7 +63,8 @@ resolve_auto_mcast_dev() {
 		[ -n "$dev" ] && { printf '%s' "$dev"; return 0; }
 	fi
 	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
-	if [ "$mode" = "ipoe_bridge" ] && [ -d /sys/class/net/br-iptv ]; then
+	if { [ "$mode" = "ipoe_bridge" ] || [ "$mode" = "ipoe_lan_trunk" ]; } &&
+	   [ -d /sys/class/net/br-iptv ]; then
 		printf 'br-iptv'
 		return 0
 	fi

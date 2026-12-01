@@ -1072,6 +1072,17 @@ apply_config() {
 			uci set network.zte_iptv_lan_dev.ipv6='0'
 			configure_8021q_pcp zte_iptv_lan_dev "${vlan_prio}"
 			uci add_list "network.zte_iptv_br.ports=${mux_subif}"
+			# Lightweight proto=none interface placeholders keep the generated
+			# VLAN netdevs visible in LuCI Network → Interfaces → Devices.
+			# They do not add addresses, routes or firewall memberships.
+			uci set network.zte_iptv_wan_dev_if='interface'
+			uci set network.zte_iptv_wan_dev_if.proto='none'
+			uci set "network.zte_iptv_wan_dev_if.device=${wan_subif}"
+			uci set network.zte_iptv_wan_dev_if.auto='1'
+			uci set network.zte_iptv_lan_dev_if='interface'
+			uci set network.zte_iptv_lan_dev_if.proto='none'
+			uci set "network.zte_iptv_lan_dev_if.device=${mux_subif}"
+			uci set network.zte_iptv_lan_dev_if.auto='1'
 			if [ -n "${mcast_vlan}" ]; then
 				claimed_vlan_names="$(get_claimed_vlan_subif_names zte_iptv_lan_mcast_dev)"
 				case " ${claimed_vlan_names} " in
@@ -1088,6 +1099,10 @@ apply_config() {
 				uci add_list "network.zte_iptv_br.ports=${mux_mcast_subif}"
 				uci set network.zte_iptv_lan_mcast_dev.learning='0'
 				uci set network.zte_iptv_lan_mcast_dev.unicast_flood='0'
+				uci set network.zte_iptv_lan_mcast_dev_if='interface'
+				uci set network.zte_iptv_lan_mcast_dev_if.proto='none'
+				uci set "network.zte_iptv_lan_mcast_dev_if.device=${mux_mcast_subif}"
+				uci set network.zte_iptv_lan_mcast_dev_if.auto='1'
 			fi
 		else
 			for tok in ${sel_ports}; do
@@ -1453,6 +1468,7 @@ emit_status_json() {
 	local vlan_id mcast_vlan table_id auth_type bridge_ipoe opt60_prev="" opt60_act=""
 	local briptv_present="false" briptv_up="false" briptv_snooping=0 briptv_members="" briptv_ip_disp=""
 	local trunk_port="" trunk_subif="" trunk_mcast_subif=""
+	local trunk_wan_subif="" trunk_br_dev=""
 	local p first in_iptv
 	local ipoe_up="false" ipoe_pending="false" ipoe_dev="" ipoe_ip="" ipoe_mask="" ipoe_gw="" ipoe_dns=""
 	local ipoe_uptime=0 ipoe_lease=0 opt121_cnt=0 tbl_route_cnt=0
@@ -1512,10 +1528,15 @@ emit_status_json() {
 	if [ "${mode}" = "ipoe_lan_trunk" ]; then
 		trunk_port="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
 		trunk_port="${trunk_port%%:*}"
-		trunk_subif="${trunk_port}.${vlan_id}"
-		if [ -n "${mcast_vlan}" ]; then
+		trunk_subif="$(uci -q get network.zte_iptv_lan_dev.name 2>/dev/null || true)"
+		[ -n "${trunk_subif}" ] || trunk_subif="${trunk_port}.${vlan_id}"
+		trunk_mcast_subif="$(uci -q get network.zte_iptv_lan_mcast_dev.name 2>/dev/null || true)"
+		if [ -z "${trunk_mcast_subif}" ] && [ -n "${mcast_vlan}" ]; then
 			trunk_mcast_subif="${trunk_port}.${mcast_vlan}"
 		fi
+		trunk_wan_subif="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
+		[ -n "${trunk_wan_subif}" ] || trunk_wan_subif="${wan_dev}.${vlan_id}"
+		trunk_br_dev="$(uci -q get network.zte_iptv_br.name 2>/dev/null || echo br-iptv)"
 	fi
 
 	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_lan_trunk" ]; } || [ "${bridge_ipoe}" = "1" ]; then
@@ -1670,9 +1691,10 @@ emit_status_json() {
 	emit_json_str_array "${briptv_members}"
 	printf '},'
 
-	printf '"lan_trunk":{"port":"%s","subif":"%s","mcast_subif":"%s"},' \
+	printf '"lan_trunk":{"port":"%s","subif":"%s","mcast_subif":"%s","wan_subif":"%s","br_dev":"%s"},' \
 		"$(json_escape "${trunk_port}")" "$(json_escape "${trunk_subif}")" \
-		"$(json_escape "${trunk_mcast_subif}")"
+		"$(json_escape "${trunk_mcast_subif}")" "$(json_escape "${trunk_wan_subif}")" \
+		"$(json_escape "${trunk_br_dev}")"
 
 	printf '"ipoe":{"up":%s,"pending":%s,"device":"%s","ipaddr":"%s","mask":"%s","gateway":"%s","dns":' \
 		"${ipoe_up}" "${ipoe_pending}" "$(json_escape "${ipoe_dev}")" \

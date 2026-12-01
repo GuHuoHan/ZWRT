@@ -328,11 +328,16 @@ var CBILanPortMulti = form.Value.extend({
 		if (!container)
 			return this.cfgvalue(section_id);
 		var checked = [];
-		container.querySelectorAll('input[type="checkbox"][data-port]').forEach(function(chk) {
-			if (chk.checked)
-				checked.push(chk.getAttribute('data-port'));
+		container.querySelectorAll('input[data-port]:checked').forEach(function(chk) {
+			checked.push(chk.getAttribute('data-port'));
 		});
 		return checked;
+	},
+
+	getCurrentMode: function(section_id) {
+		var modeWidget = this.section && this.section.children ?
+			this.section.children.filter(function(c) { return c.option === 'mode'; })[0] : null;
+		return modeWidget ? modeWidget.formvalue(section_id) : uci.get('zte_iptv', section_id, 'mode');
 	},
 
 	updatePortBadges: function(section_id, ports) {
@@ -385,6 +390,15 @@ var CBILanPortMulti = form.Value.extend({
 				'data-port': p.name,
 				'checked': selectedMap[p.name] ? 'checked' : null,
 				'change': function() {
+					if (this.checked && self.getCurrentMode(section_id) === 'ipoe_lan_trunk') {
+						var root = this.closest('.ziptv-port-selector');
+						if (root) {
+							root.querySelectorAll('input[data-port]').forEach(function(other) {
+								if (other !== this)
+									other.checked = false;
+							}.bind(this));
+						}
+					}
 					self.triggerValidation(section_id);
 				}
 			});
@@ -400,9 +414,7 @@ var CBILanPortMulti = form.Value.extend({
 	},
 
 	validate: function(section_id, value) {
-		var modeWidget = this.section && this.section.children ?
-			this.section.children.filter(function(c) { return c.option === 'mode'; })[0] : null;
-		var curMode = modeWidget ? modeWidget.formvalue(section_id) : uci.get('zte_iptv', section_id, 'mode');
+		var curMode = this.getCurrentMode(section_id);
 		if (curMode === 'ipoe_wan_only')
 			return true;
 
@@ -785,7 +797,11 @@ return view.extend({
 			ipoeMainText = trunkPort + ' · ' + (st.wan_dev || 'pon') + '.' + (st.vlan_id || '-');
 			ipoeSubNodes = [
 				E('div', {}, _('untagged：普通上网（复用口保留在 br-lan）· tagged：IPTV 业务 VLAN %s').format(st.vlan_id || '-')),
-				E('div', {}, _('br-iptv 成员：%s').format(trunkS.subif || '-')),
+				E('div', {}, _('生成设备：%s · %s · %s').format(
+					trunkS.wan_subif || ((st.wan_dev || 'pon') + '.' + (st.vlan_id || '-')),
+					trunkS.br_dev || 'br-iptv',
+					trunkS.subif || '-')),
+				trunkS.mcast_subif ? E('div', {}, _('组播 VLAN 设备：%s').format(trunkS.mcast_subif)) : '',
 				E('div', {}, _('D-13 二层光桥硬件卸载接管 VLAN 透传，不占用 CPU'))
 			];
 		} else if (mode === 'ipoe_bridge' && !st.bridge_router_ipoe) {

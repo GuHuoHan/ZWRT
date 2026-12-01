@@ -4,10 +4,16 @@
 'require form';
 'require uci';
 'require ui';
-'require poll';
 
 var CSS_ID = 'zte-netcfg-css-v1';
 var CTL = '/usr/sbin/zte-netcfg-ctl';
+var LAN_FALLBACK = [ 'lan1', 'lan2', 'lan3', 'lan4' ];
+var STATUS_STRING_FIELDS = [
+	'mode', 'proto', 'device', 'wan_dev', 'ipaddr', 'gateway', 'dns',
+	'vlan_id', 'br_lan_ports', 'pulled_ports', 'lan_port_pool',
+	'bridge_members', 'dhcp_type', 'dhcp_start', 'dhcp_limit'
+];
+var STATUS_BOOL_FIELDS = [ 'enabled', 'active', 'up', 'bridge_present' ];
 
 function ensureStylesheet() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
@@ -112,32 +118,85 @@ function splitWords(str) {
 	return out;
 }
 
+/* PON config.js normalizes its status object before touching the form renderer.
+ * netcfg must do the same because its status comes from an external ctl script. */
+function normalizeStatus(st) {
+	var out = {};
+
+	if (st && typeof st === 'object')
+		Object.keys(st).forEach(function(k) { out[k] = st[k]; });
+
+	STATUS_STRING_FIELDS.forEach(function(k) {
+		var v = out[k];
+		out[k] = (v === null || v === undefined) ? '' : String(v);
+	});
+
+	STATUS_BOOL_FIELDS.forEach(function(k) {
+		var v = out[k];
+		out[k] = (v === true || v === 1 || v === '1' || v === 'true');
+	});
+
+	if (!Array.isArray(out.wan_candidates))
+		out.wan_candidates = splitWords(out.wan_candidates);
+
+	return out;
+}
+
+function normalizePortPool(st) {
+	var pool = splitWords(st && st.lan_port_pool);
+	if (!pool.length)
+		pool = splitWords(st && st.br_lan_ports);
+	if (!pool.length)
+		pool = LAN_FALLBACK.slice();
+
+	var seen = {};
+	var out = [];
+	pool.forEach(function(p) {
+		p = String(p || '').trim();
+		if (!p || seen[p])
+			return;
+		seen[p] = true;
+		out.push(p);
+	});
+	return out;
+}
+
 function collectLeases() {
 	/* Static DHCP bindings are stored as a flat UCI list of "mac=ip" items.
 	 * LuCI renders one DynamicList row per binding. */
 	var rows = [];
 	var raw = uci.get('zte_netcfg', 'main', 'static_leases');
+
 	if (Array.isArray(raw))
 		rows = raw.slice();
 	else if (typeof raw === 'string')
 		rows = splitWords(raw);
-	return rows;
+
+	return rows.map(function(v) { return String(v); }).filter(function(v) { return !!v; });
 }
 
 return view.extend({
 	statusData: null,
 	leaseRows: [],
+	loadError: null,
 
 	load: function() {
 		ensureStylesheet();
 		var self = this;
+		self.loadError = null;
+
 		return Promise.all([
 			uci.load('zte_netcfg'),
-			execCtl('status').catch(function() { return null; })
+			execCtl('status').then(function(st) {
+				return normalizeStatus(st);
+			}).catch(function(err) {
+				self.loadError = err && err.message ? err.message : String(err);
+				return normalizeStatus(null);
+			})
 		]).then(function(res) {
 			if (!uci.get('zte_netcfg', 'main'))
 				uci.add('zte_netcfg', 'netcfg', 'main');
-			self.statusData = res[1] || {};
+			self.statusData = normalizeStatus(res[1]);
 			self.leaseRows = collectLeases();
 			return self.statusData;
 		});
@@ -172,6 +231,8 @@ return view.extend({
 		});
 
 		return E('div', { 'class': 'znet-card' }, [
+			this.loadError ? E('div', { 'class': 'znet-pill znet-pill-warn', 'style': 'margin-bottom:10px;' },
+				_('状态读取失败: %s').format(this.loadError)) : '',
 			E('div', { 'class': 'znet-header' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'znet-card-title' }, _('网络设置状态')),
@@ -279,9 +340,8 @@ return view.extend({
 
 	render: function(data) {
 		var self = this;
-		var st = data || {};
-		var pool = splitWords(st.lan_port_pool);
-		var mcastBr = splitWords(st.bridge_members);
+		var st = normalizeStatus(data);
+		var pool = normalizePortPool(st);
 
 		var m = new form.Map('zte_netcfg', _('网络设置'),
 			_('配置宽带上网业务：可由本机拨号上网，也可把业务桥接给下挂路由器，或让本机作为交换机与 DHCP 服务器。所有网络改动由后台脚本完成，保存后自动应用。'));

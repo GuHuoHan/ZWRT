@@ -20,10 +20,14 @@ MODE="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
 BRIDGE_IPOE="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
 AUTH_TYPE="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
 
-if [ "$MODE" = "ipoe_bridge" ]; then
+if [ "$MODE" = "ipoe_bridge" ] || [ "$MODE" = "ipoe_lan_trunk" ]; then
 	MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
 	VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
-	MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+	if [ "$MODE" = "ipoe_lan_trunk" ]; then
+		MCAST_DEV="$(uci -q get network.zte_iptv_lan_mcast_dev.name 2>/dev/null || true)"
+	else
+		MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+	fi
 	if [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] && [ -n "$MCAST_DEV" ] && \
 	   [ -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; then
 		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" ] && \

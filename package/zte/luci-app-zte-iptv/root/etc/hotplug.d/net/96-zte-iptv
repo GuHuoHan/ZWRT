@@ -7,13 +7,18 @@ DEV="${DEVICENAME:-${INTERFACE:-}}"
 [ -n "$DEV" ] || exit 0
 
 [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null)" = "1" ] || exit 0
-[ "$(uci -q get zte_iptv.main.mode 2>/dev/null)" = "ipoe_bridge" ] || exit 0
+MODE="$(uci -q get zte_iptv.main.mode 2>/dev/null || true)"
+[ "$MODE" = "ipoe_bridge" ] || [ "$MODE" = "ipoe_lan_trunk" ] || exit 0
 
 MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
 VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
 [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] || exit 0
 
-MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+if [ "$MODE" = "ipoe_lan_trunk" ]; then
+	MCAST_DEV="$(uci -q get network.zte_iptv_lan_mcast_dev.name 2>/dev/null || true)"
+else
+	MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+fi
 [ -n "$MCAST_DEV" ] && [ "$DEV" = "$MCAST_DEV" ] || exit 0
 
 (
