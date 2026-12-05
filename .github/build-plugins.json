@@ -1,0 +1,267 @@
+{
+  "_comment": "本文件是编译配置唯一真相源。改动后需同步上游并提交 CI 分支。",
+  "default_profile": "sg350h",
+  "_capacity_comment": "编译前跑 check-capacity.py 校验容量，不满足直接失败。",
+  "device_profiles": {
+    "star_sg350h": "sg350h"
+  },
+  "profiles": {
+    "sg350h": [
+      "luci-core",
+      "system",
+      "pon",
+      "iptv",
+      "sqm",
+      "storage",
+      "extras",
+      "theme",
+      "smartdns",
+      "adblock",
+      "prism",
+      "flowproxy",
+      "sec"
+    ]
+  },
+  "profile_desc": {
+    "sg350h": "SG350H 精简实用档：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
+  },
+  "groups": {
+    "sqm": {
+      "desc": "NPU 智能限速 (Smart DPU SQM v5)",
+      "packages": [
+        "luci-app-zte-sqm",
+        "sqm-npu-policy",
+        "npu-qos",
+        "zte-core"
+      ]
+    },
+    "fwslot": {
+      "desc": "固件双分区切换 (仅 SR1010 / SR1010-Max 生效)",
+      "packages": [
+        "luci-app-zte-fwslot",
+        "zte-fwslot"
+      ]
+    },
+    "flowproxy": {
+      "desc": "FlowProxy 流量分流 (nftables)",
+      "packages": [
+        "luci-app-flowproxy"
+      ]
+    },
+    "prism": {
+      "desc": "Prism 透明代理 (fw4 / NPU 直连 TUN)",
+      "packages": [
+        "luci-app-prism"
+      ]
+    },
+    "sec": {
+      "desc": "ZX279133 安全控制 / 加密引擎工具",
+      "packages": [
+        "zx-sec-ctl"
+      ]
+    },
+    "theme": {
+      "desc": "LuCI design 主题",
+      "packages": [
+        "luci-theme-design"
+      ]
+    },
+    "system": {
+      "desc": "系统增强 (默认设置 / 自动挂载 / Samba 共享 / 变频)",
+      "packages": [
+        "default-settings",
+        "default-settings-chn",
+        "automount",
+        "autosamba",
+        "autocore",
+        "cpufreq"
+      ]
+    },
+    "tunnel": {
+      "desc": "内网穿透 / 代理工具 (frp / gost / v2raya / xfrpc)",
+      "packages": [
+        "luci-app-frpc",
+        "luci-app-frps",
+        "luci-app-gost",
+        "luci-app-v2raya",
+        "luci-app-xfrpc"
+      ]
+    },
+    "mesh": {
+      "desc": "组网 (ZeroTier)",
+      "packages": [
+        "luci-app-zerotier"
+      ]
+    },
+    "dns": {
+      "desc": "动态域名 + HTTPS DNS",
+      "packages": [
+        "luci-app-ddns-go",
+        "luci-app-https-dns-proxy"
+      ]
+    },
+    "media": {
+      "desc": "影音播放 (不含音频栈应用, 如 minidlna/airplay2)",
+      "packages": [
+        "luci-app-filebrowser",
+        "luci-app-vsftpd",
+        "luci-app-dufs"
+      ]
+    },
+    "download": {
+      "desc": "下载工具 (aria2)",
+      "packages": [
+        "luci-app-aria2"
+      ]
+    },
+    "storage": {
+      "desc": "网络存储挂载 (Samba)。CIFS 客户端不可用：ZTE target 内核 # CONFIG_CIFS is not set => kmod-fs-cifs 打包失败，故不安装 luci-app-cifs-mount",
+      "packages": [
+        "luci-app-samba4"
+      ]
+    },
+    "extras": {
+      "desc": "mid 档专属：KMS 激活服务器(vlmcsd) + 硬盘空闲省电(hd-idle)",
+      "packages": [
+        "luci-app-vlmcsd",
+        "luci-app-hd-idle"
+      ]
+    },
+    "luci-core": {
+      "desc": "精简 LuCI (基础框架与状态页)",
+      "packages": [
+        "luci-base",
+        "luci-mod-admin-full",
+        "luci-mod-network",
+        "luci-mod-status",
+        "luci-mod-system",
+        "luci-mod-rpc",
+        "luci-app-firewall",
+        "luci-i18n-base-zh-cn"
+      ]
+    },
+    "iptv": {
+      "desc": "ZTE IPTV (桥接 / 纯 fw4 OMCProxy / MSD Hub)",
+      "packages": [
+        "luci-app-zte-iptv",
+        "zte-iptv-omcproxy",
+        "zte-iptv-msd"
+      ]
+    },
+    "pon": {
+      "desc": "ZX279133 原生 PON v3.0 管理",
+      "packages": [
+        "luci-app-zte-pon",
+        "zte-pon-tools"
+      ]
+    },
+    "smartdns": {
+      "desc": "SmartDNS 本地 DNS 服务器（缓存/测速/防污染，加密上游配合 dnsmasq）",
+      "packages": [
+        "smartdns",
+        "luci-app-smartdns"
+      ],
+      "config": [
+        "CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI=n"
+      ]
+    },
+    "adblock": {
+      "desc": "Adblock Fast 轻量 DNS 广告拦截（跑完即退出，低内存，配合 dnsmasq/SmartDNS）",
+      "packages": [
+        "adblock-fast",
+        "luci-app-adblock-fast"
+      ]
+    }
+  },
+  "all_groups": [
+    "sqm",
+    "fwslot",
+    "flowproxy",
+    "prism",
+    "sec",
+    "theme",
+    "system",
+    "tunnel",
+    "mesh",
+    "dns",
+    "media",
+    "download",
+    "storage",
+    "extras",
+    "luci-core",
+    "iptv",
+    "pon",
+    "smartdns",
+    "adblock"
+  ],
+  "group_size_estimate_mib": {
+    "luci-core": 6.0,
+    "iptv": 2.0,
+    "pon": 1.5,
+    "sqm": 3.0,
+    "fwslot": 0.3,
+    "flowproxy": 0.5,
+    "prism": 0.5,
+    "sec": 1.0,
+    "theme": 1.5,
+    "system": 3.0,
+    "tunnel": 12.0,
+    "mesh": 8.0,
+    "dns": 12.0,
+    "media": 3.0,
+    "download": 3.0,
+    "storage": 4.0,
+    "extras": 0.5,
+    "smartdns": 1.5,
+    "adblock": 0.5
+  },
+  "device_storage": {
+    "star_sg350h": {
+      "mib": 211,
+      "note": "UBI 211 MiB"
+    }
+  },
+  "exclude_luci_apps": [
+    "luci-app-airplay2",
+    "luci-app-appfilter",
+    "luci-app-cifs-mount",
+    "luci-app-dcwapd",
+    "luci-app-diskman",
+    "luci-app-docker",
+    "luci-app-dockerman",
+    "luci-app-eqos",
+    "luci-app-homeproxy",
+    "luci-app-ipsec-vpnd",
+    "luci-app-keepalived",
+    "luci-app-ledtrig-usbport",
+    "luci-app-libreswan",
+    "luci-app-lorawan-basicstation",
+    "luci-app-minidlna",
+    "luci-app-music-remote-center",
+    "luci-app-nfs",
+    "luci-app-openclash",
+    "luci-app-passwall",
+    "luci-app-podman",
+    "luci-app-qbittorrent",
+    "luci-app-rclone",
+    "luci-app-sms-tool-js",
+    "luci-app-spotifyd",
+    "luci-app-sqm",
+    "luci-app-strongswan-swanctl",
+    "luci-app-syncthing",
+    "luci-app-transmission",
+    "luci-app-usb-printer"
+  ],
+  "_exclude_reason": {
+    "luci-app-passwall": "代理应用，用户规则不安装",
+    "luci-app-openclash": "代理应用，用户规则不安装",
+    "luci-app-store": "iStore 应用商店，用户规则取消",
+    "luci-app-minidlna": "涉及内核/源码，永久排除",
+    "luci-app-usb-printer": "涉及内核/源码，永久排除",
+    "luci-app-cifs-mount": "ZTE target 内核 CONFIG_CIFS not set，kmod-fs-cifs 不可用",
+    "luci-app-sqm": "用 ZTE 专用 NPU SQM 分组替代"
+  },
+  "verified_external_kmods": [
+    "kmod-macremapper"
+  ]
+}
