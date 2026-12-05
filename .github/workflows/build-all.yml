@@ -1,0 +1,264 @@
+name: Build ZTE SG350H firmware
+
+on:
+  push:
+    branches: [ci/build-all]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 全局统一使用 Node.js v24（checkout@v7 / upload-artifact@v7 / download-artifact@v8
+# 均为 node24 action）；构建环境也显式装 Node 24（部分 host 构建需要 node/npm）。
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  # 预检：确认本仓库 master 已同步上游 + 容量校验 + 生成档位清单
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      profile_table: ${{ steps.capacity.outputs.table }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Verify upstream fxfall/ZWRT is merged
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 上游 = fxfall/ZWRT。CI 只做只读校验：master 必须已包含上游最新提交，
+          # 否则编出的固件是旧源码。
+          UPSTREAM_SHA=$(curl -sS --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/fxfall/ZWRT/commits/master" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['sha'])" 2>/dev/null || echo "")
+          if [ -z "$UPSTREAM_SHA" ]; then
+            echo "::warning::无法获取上游 fxfall/ZWRT/master 的 sha，跳过同步校验"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin \
+            "https://github.com/fxfall/ZWRT.git:$UPSTREAM_SHA" 2>/dev/null || true
+          if git cat-file -e "$UPSTREAM_SHA^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor "$UPSTREAM_SHA" origin/master; then
+              echo "[upstream-check] OK: master 已包含上游最新提交 $UPSTREAM_SHA"
+            else
+              echo "::error::上游 fxfall/ZWRT 有未同步的提交（$UPSTREAM_SHA），请先合并上游再编译"
+              exit 1
+            fi
+          else
+            echo "::warning::无法取回上游提交对象 $UPSTREAM_SHA，跳过同步校验"
+          fi
+
+      - name: Check device capacity against plugin profile
+        id: capacity
+        run: |
+          python3 .github/check-capacity.py \
+            --manifest .github/build-plugins.json \
+            --json-out capacity-report.json \
+            | tee capacity-table.md
+          echo "table<<EOF" >> "$GITHUB_OUTPUT"
+          cat capacity-table.md >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Check plugin kernel dependencies
+        run: |
+          # 本项目不修改内核：凡需要内核模块但目标内核未开启的插件，
+          # 必须在 exclude_luci_apps 中排除，否则编译必然失败。
+          python3 .github/check-kernel-deps.py \
+            --manifest .github/build-plugins.json \
+            --target-config target/linux/zte/zx279133/config-7.3
+
+      - name: Generate profile plugin list
+        run: |
+          python3 .github/gen-profile-doc.py \
+            --manifest .github/build-plugins.json \
+            --output 档位插件清单.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: profile-docs
+          path: |
+            档位插件清单.md
+            capacity-report.json
+          retention-days: 30
+
+  build:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: star_sg350h
+            label: STAR SG350H
+            profile: sg350h-mesh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h .
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex git rsync unzip zip wget curl \
+            libncurses5-dev libssl-dev zlib1g-dev gawk gettext \
+            libxml-parser-perl patch python3 python3-setuptools \
+            squashfs-tools ecj
+
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # CI 层修正 rust 的 llvm 下载方式（不动 feed 提交、不动内核、不动源码）
+          if grep -q 'llvm.download-ci-llvm=true' feeds/packages/lang/rust/Makefile 2>/dev/null; then
+            echo "Patching rust: llvm.download-ci-llvm true -> false"
+            sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
+          fi
+          # 硬校验：libffi 必须存在（否则 python3 等会因缺 ffi.h 失败）
+          if [ ! -f feeds/packages/libs/libffi/Makefile ]; then
+            echo "FATAL: libffi 不在 packages feed 中，python3 会因缺 ffi.h 编译失败"
+            exit 1
+          fi
+          echo "[feeds] update + install OK"
+
+      - name: Generate config
+        id: gencfg
+        env:
+          DEVICE: ${{ matrix.device }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          python3 .github/gen-firmware-config.py \
+            --manifest .github/build-plugins.json \
+            --profile "$PROFILE" \
+            --luci-apps-dir feeds/luci \
+            --device "$DEVICE" \
+            --profile-out "$RUNNER_TEMP/.profile" \
+            --output .config
+          EFFECTIVE_PROFILE=$(tr -d '[:space:]' < "$RUNNER_TEMP/.profile")
+          echo "[gen-config] 机型 $DEVICE / 档位 $EFFECTIVE_PROFILE"
+          echo "profile=$EFFECTIVE_PROFILE" >> "$GITHUB_OUTPUT"
+          echo "===== .config (选中包) ====="
+          grep '^CONFIG_PACKAGE_.*=y' .config | head -80
+          make defconfig
+
+      - name: Download packages
+        run: make download -j$(nproc) || make download -j1
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        env:
+          DEVICE: ${{ matrix.device }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          mkdir -p artifacts
+          find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) \
+            -exec cp -v {} artifacts/ \;
+          # 附件名带档位标识，供 publish 与用户辨认
+          mkdir -p upload
+          while IFS= read -r -d '' f; do
+            cp -f "$f" "upload/firmware-${DEVICE}-${PROFILE}__$(basename "$f")"
+          done < <(find artifacts -maxdepth 1 -type f \
+                     \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0)
+          ls -lh upload/
+          COUNT=$(find upload -type f | wc -l)
+          echo "collected files: $COUNT"
+          [ "$COUNT" -gt 0 ] || { echo "ERROR: 没有固件产物"; exit 1; }
+          BAD=$(find upload -type f | grep -vE -- '-sg350h-mesh__' | head)
+          [ -z "$BAD" ] || { echo "ERROR: 附件名缺档位标识: $BAD"; exit 1; }
+          echo "附件档位标识校验通过"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.device }}-${{ matrix.profile }}
+          path: upload/
+          retention-days: 30
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts/
+
+      - name: Collect firmware
+        run: |
+          mkdir -p upload
+          while IFS= read -r -d '' f; do
+            cp -f "$f" "upload/$(basename "$f")"
+          done < <(find artifacts -type f \
+                     \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0)
+          find upload -type f | sort
+          COUNT=$(find upload -type f | wc -l)
+          [ "$COUNT" -gt 0 ] || { echo "ERROR: 没有固件被收集到"; exit 1; }
+          BAD=$(find upload -type f | grep -vE -- '-sg350h-mesh__' | head)
+          [ -z "$BAD" ] || { echo "ERROR: 附件名缺档位标识: $BAD"; exit 1; }
+          echo "附件档位标识校验通过，共 $COUNT 个"
+
+      - name: Generate changelog (中文)
+        run: |
+          PREV_TAG=$(git tag -l 'fw-all-*' --sort=-creatordate | head -1)
+          if [ -n "$PREV_TAG" ]; then
+            python3 .github/gen-changelog.py --prev-tag "$PREV_TAG" --output changelog.md
+          else
+            python3 .github/gen-changelog.py --output changelog.md
+          fi
+          cat changelog.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          TAG="fw-all-$(date +%Y%m%d)-$(date +%H%M)-${RUN_NUM}"
+          mapfile -d '' ASSETS < <(find upload -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0 | sort -z)
+          TOTAL=${#ASSETS[@]}
+          echo "待上传附件数: $TOTAL"
+          [ "$TOTAL" -gt 0 ] || { echo "ERROR: 没有可上传附件"; exit 1; }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "ZTE SG350H 固件 $(date +%Y%m%d-%H%M)" \
+              --notes-file changelog.md \
+              --target "$GITHUB_SHA"
+          else
+            gh release edit "$TAG" --title "ZTE SG350H 固件 $(date +%Y%m%d-%H%M)" --notes-file changelog.md
+          fi
+          BATCH=6
+          for ((i=0; i<TOTAL; i+=BATCH)); do
+            chunk=("${ASSETS[@]:i:BATCH}")
+            echo "上传批次: $((i/BATCH+1)) / $(( (TOTAL+BATCH-1)/BATCH )) — ${#chunk[@]} 个文件"
+            gh release upload "$TAG" "${chunk[@]}" --clobber
+          done
+          UPLOADED=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          echo "Release 附件数: $UPLOADED / $TOTAL"
+          [ "$UPLOADED" -eq "$TOTAL" ] || { echo "ERROR: 附件数不匹配"; exit 1; }
+          gh release view "$TAG" --json url --jq .url
