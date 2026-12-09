@@ -709,7 +709,19 @@ teardown_and_restore() {
 		full_pool="$(get_full_lan_pool "${br_sec}")"
 		if [ -n "${full_pool}" ]; then
 			set_bridge_ports "${br_sec}" "${full_pool}" "${saved_specs}"
+		else
+			# Cannot rebuild the br-lan port list: keep the tracking state so a
+			# later teardown/re-apply can still restore the pulled LAN ports.
+			logger -t zte-iptv "WARNING: br-lan port pool empty; keeping IPTV port tracking"
+			printf '%s' "${restored}"
+			return 1
 		fi
+	else
+		# br-lan section missing (e.g. user reworked the network config):
+		# do NOT drop the tracking records, ports would be lost forever.
+		logger -t zte-iptv "WARNING: br-lan section not found; keeping IPTV port tracking"
+		printf '%s' "${restored}"
+		return 1
 	fi
 
 	delete_prefixed_sections network

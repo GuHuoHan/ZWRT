@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <ifaddrs.h>
 #include <inttypes.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -224,8 +225,35 @@ static void fetch_iface_ipv4(const char *ifname, struct in_addr *out)
 	close(fd);
 }
 
-static int find_downlink_by_ifindex(const struct omc_ctx *ctx, int ifindex)
+/* Fetch the first link-local IPv6 address of an interface (needed as the
+ * source of MLD queries per RFC 3810). Returns false when none exists. */
+static bool fetch_iface_ipv6_ll(const char *ifname, struct in6_addr *out)
 {
+	struct ifaddrs *ifa, *it;
+	bool found = false;
+
+	out->s6_addr32[0] = 0;
+	if (getifaddrs(&ifa) != 0)
+		return false;
+	for (it = ifa; it; it = it->ifa_next) {
+		struct sockaddr_in6 *sin6;
+
+		if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET6)
+			continue;
+		if (strcmp(it->ifa_name, ifname) != 0)
+			continue;
+		sin6 = (struct sockaddr_in6 *)it->ifa_addr;
+		if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+			*out = sin6->sin6_addr;
+			found = true;
+			break;
+		}
+	}
+	freeifaddrs(ifa);
+	return found;
+}
+
+static int find_downlink_by_ifindex(const struct omc_ctx *ctx, int ifindex){
 	for (int i = 0; i < ctx->num_downs; i++) {
 		if (ctx->downs[i].ifindex == ifindex)
 			return i;
@@ -364,6 +392,65 @@ static void send_igmp_query(struct omc_ctx *ctx, int dl_idx, struct in_addr grp,
 	dst.sin_family = AF_INET;
 	dst.sin_addr.s_addr = grp.s_addr ? grp.s_addr : htonl(0xe0000001U); /* 224.0.0.1 */
 	(void)sendto(ctx->igmp_fd, pkt, qlen, 0, (struct sockaddr *)&dst, sizeof(dst));
+}
+
+/* MLDv2-compatible General Query (type 130) on one downlink. The kernel
+ * computes the ICMPv6 checksum for IPPROTO_ICMPV6 raw sockets, so we send
+ * with a zero checksum. A v1-style 24-byte message is understood by both
+ * MLDv1 and MLDv2 listeners. */
+static void send_mld_query(struct omc_ctx *ctx, int dl_idx,
+			   const struct in6_addr *grp, uint16_t max_resp_ms)
+{
+	struct downlink_iface *dl = &ctx->downs[dl_idx];
+	struct icmp6_hdr *h;
+	uint8_t pkt[24];
+	struct sockaddr_in6 dst;
+	struct in6_addr lladdr;
+	struct iovec iov;
+	struct msghdr msg;
+	char cbuf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+
+	if (ctx->mld_fd < 0)
+		return;
+	if (!fetch_iface_ipv6_ll(dl->name, &lladdr))
+		return; /* MLD queries must originate from a link-local address */
+
+	memset(pkt, 0, sizeof(pkt));
+	h = (struct icmp6_hdr *)pkt;
+	h->icmp6_type = MLD_LISTENER_QUERY;
+	h->icmp6_code = 0;
+	h->icmp6_cksum = 0; /* kernel fills via IPV6_CHECKSUM */
+	h->icmp6_data16[0] = htons(max_resp_ms); /* Maximum Response Code */
+	h->icmp6_data16[1] = 0; /* reserved */
+	if (grp)
+		memcpy(&pkt[8], grp, 16); /* :: = general query */
+
+	memset(&dst, 0, sizeof(dst));
+	dst.sin6_family = AF_INET6;
+	dst.sin6_addr.s6_addr16[0] = htons(0xff02);
+	dst.sin6_addr.s6_addr32[3] = htonl(1); /* ff02::1 all-nodes */
+
+	iov.iov_base = pkt;
+	iov.iov_len = sizeof(pkt);
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_name = &dst;
+	msg.msg_namelen = sizeof(dst);
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+
+	memset(cbuf, 0, sizeof(cbuf));
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+	cm->cmsg_level = IPPROTO_IPV6;
+	cm->cmsg_type = IPV6_PKTINFO;
+	cm->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
+	struct in6_pktinfo *pi = (struct in6_pktinfo *)CMSG_DATA(cm);
+	memset(pi, 0, sizeof(*pi));
+	pi->ipi6_addr = lladdr;
+	pi->ipi6_ifindex = dl->ifindex;
+
+	(void)sendmsg(ctx->mld_fd, &msg, 0);
 }
 
 static void handle_downlink_join_v4(struct omc_ctx *ctx, int dl_idx, struct in_addr grp)
@@ -899,6 +986,10 @@ static void on_periodic_tick(struct omc_ctx *ctx)
 		} else {
 			ctx->next_query_sec = now + (uint64_t)ctx->query_interval;
 		}
+		/* MLD general queries keep IPv6 listener memberships alive; without
+		 * them downstream groups silently expire (~2 min) and streams stop. */
+		for (int d = 0; d < ctx->num_downs; d++)
+			send_mld_query(ctx, d, NULL, 10000); /* 10.0s max resp */
 	}
 
 	/* 2. Expire stale IPv4 group memberships & idle MFC entries */

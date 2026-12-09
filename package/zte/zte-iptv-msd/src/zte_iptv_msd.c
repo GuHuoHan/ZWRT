@@ -124,7 +124,6 @@ enum rtsp_state {
 struct rtsp_proxy {
 	enum rtsp_state st;
 	int fd;
-	struct ep_item ep;
 	char host[128];
 	uint16_t port;
 	char uri[512];
@@ -159,6 +158,10 @@ struct http_client {
 	enum cli_mode mode;
 	int fd;
 	struct ep_item ep;
+	/* RTSP upstream registration lives in the (pooled) client instead of
+	 * the heap-allocated rtsp_proxy, so stale epoll events fetched in the
+	 * same batch as a close can never reference freed memory. */
+	struct ep_item ep_rtsp;
 	uint32_t ep_events;
 	struct sockaddr_in peer;
 	uint64_t connected_ms;
@@ -967,7 +970,7 @@ static void rtsp_queue_cmd(struct http_client *c, const char *method,
 		r->session_id[0] ? "\r\n" : "",
 		extra_hdrs ? extra_hdrs : "");
 
-	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &r->ep };
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &c->ep_rtsp };
 	(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_MOD, r->fd, &ev);
 }
 
@@ -1007,11 +1010,11 @@ static int rtsp_connect(struct http_client *c)
 	r->tx_len = 0;
 	r->tx_sent = 0;
 	r->deadline_ms = mono_ms() + 8000ULL;
-	r->ep.kind = EP_CLIENT_RTSP;
-	r->ep.fd = fd;
-	r->ep.owner = c;
+	c->ep_rtsp.kind = EP_CLIENT_RTSP;
+	c->ep_rtsp.fd = fd;
+	c->ep_rtsp.owner = c;
 
-	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &r->ep };
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &c->ep_rtsp };
 	(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev);
 	return 0;
 }
@@ -1050,7 +1053,7 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 		} else {
 			r->tx_sent += (size_t)n;
 			if (r->tx_sent >= r->tx_len) {
-				struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &r->ep };
+				struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &c->ep_rtsp };
 				(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_MOD, r->fd, &ev);
 			}
 		}
@@ -2095,20 +2098,35 @@ int main(int argc, char **argv)
 				on_timer_tick(&ctx);
 				break;
 			case EP_HUB_MCAST:
-				hub_on_udp_readable((struct channel_hub *)it->owner, it->fd, false);
-				break;
 			case EP_HUB_FCC_RTP:
-				hub_on_udp_readable((struct channel_hub *)it->owner, it->fd, true);
+			case EP_HUB_FCC_RTCP: {
+				/* Hub slots are pooled but reusable: a stale event
+				 * from an earlier batch must not touch a released
+				 * or reassigned hub. */
+				struct channel_hub *h = (struct channel_hub *)it->owner;
+
+				if (!h || !h->used)
+					break;
+				if (it->kind == EP_HUB_MCAST)
+					hub_on_udp_readable(h, it->fd, false);
+				else if (it->kind == EP_HUB_FCC_RTP)
+					hub_on_udp_readable(h, it->fd, true);
+				else
+					hub_on_fcc_rtcp(h);
 				break;
-			case EP_HUB_FCC_RTCP:
-				hub_on_fcc_rtcp((struct channel_hub *)it->owner);
-				break;
+			}
 			case EP_CLIENT_HTTP:
-				on_client_http_event((struct http_client *)it->owner, events[i].events);
+			case EP_CLIENT_RTSP: {
+				struct http_client *c = (struct http_client *)it->owner;
+
+				if (!c || !c->used)
+					break;
+				if (it->kind == EP_CLIENT_HTTP)
+					on_client_http_event(c, events[i].events);
+				else
+					rtsp_on_event(c, events[i].events);
 				break;
-			case EP_CLIENT_RTSP:
-				rtsp_on_event((struct http_client *)it->owner, events[i].events);
-				break;
+			}
 			}
 		}
 	}

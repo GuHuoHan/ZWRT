@@ -360,8 +360,13 @@ var CBILanPortMulti = form.Value.extend({
 		var container = (typeof document !== 'undefined') ? document.getElementById(this.cbid(section_id)) : null;
 		if (!container)
 			return this.cfgvalue(section_id);
+		var boxes = container.querySelectorAll('input[type="checkbox"][data-port]');
+		/* Empty-state placeholder (port scan failed): fall back to the saved
+		 * config instead of silently wiping lan_ports on save. */
+		if (!boxes.length)
+			return this.cfgvalue(section_id);
 		var checked = [];
-		container.querySelectorAll('input[type="checkbox"][data-port]').forEach(function(chk) {
+		boxes.forEach(function(chk) {
 			if (chk.checked)
 				checked.push(chk.getAttribute('data-port'));
 		});

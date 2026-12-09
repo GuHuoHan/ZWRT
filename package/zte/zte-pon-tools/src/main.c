@@ -1194,7 +1194,35 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 	if (cfd < 0)
 		return;
 
-	n = read(cfd, req, sizeof(req) - 1U);
+	/* Never trust the peer: a client that connects without sending would
+	 * otherwise block this single-threaded daemon's OMCI loop. Bound the
+	 * whole exchange with a short deadline and non-blocking I/O. */
+	{
+		int fl = fcntl(cfd, F_GETFL, 0);
+
+		if (fl >= 0)
+			fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+	}
+
+	n = 0;
+	while (n < (ssize_t)(sizeof(req) - 1U)) {
+		struct pollfd pfd;
+		ssize_t r;
+
+		pfd.fd = cfd;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, 2000) <= 0)
+			break; /* timeout or poll error: drop unresponsive peer */
+		r = read(cfd, req + n, (size_t)(sizeof(req) - 1U - (size_t)n));
+		if (r <= 0) {
+			if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				continue;
+			break;
+		}
+		n += r;
+		if (memchr(req, '\n', (size_t)n))
+			break; /* request line complete */
+	}
 	if (n <= 0) {
 		close(cfd);
 		return;
@@ -1226,12 +1254,24 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 	sb_puts(&sb, "\n");
 	if (!sb.oom && sb.buf) {
 		size_t off = 0;
+		time_t deadline = time(NULL) + 5;
 
 		while (off < sb.len) {
-			ssize_t w = write(cfd, sb.buf + off, sb.len - off);
+			struct pollfd pfd;
+			ssize_t w;
 
-			if (w <= 0)
+			if (time(NULL) >= deadline)
 				break;
+			pfd.fd = cfd;
+			pfd.events = POLLOUT;
+			if (poll(&pfd, 1, 1000) <= 0)
+				break;
+			w = write(cfd, sb.buf + off, sb.len - off);
+			if (w <= 0) {
+				if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+					continue;
+				break;
+			}
 			off += (size_t)w;
 		}
 	}
