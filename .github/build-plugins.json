@@ -23,7 +23,7 @@
     ]
   },
   "profile_desc": {
-    "sg350h": "SG350H 精简实用档：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
+    "sg350h": "SG350H 精简实用配置：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
   },
   "groups": {
     "sqm": {
@@ -121,7 +121,7 @@
       ]
     },
     "extras": {
-      "desc": "mid 档专属：KMS 激活服务器(vlmcsd) + 硬盘空闲省电(hd-idle)",
+      "desc": "通用增强：KMS 激活服务器(vlmcsd) + 硬盘空闲省电(hd-idle)",
       "packages": [
         "luci-app-vlmcsd",
         "luci-app-hd-idle"

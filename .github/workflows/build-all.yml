@@ -14,7 +14,7 @@ env:
   NODE_VERSION: '24'
 
 jobs:
-  # 预检：确认本仓库 master 已同步上游 + 容量校验 + 生成档位清单
+  # 预检：确认本仓库 master 已同步上游 + 容量校验 + 生成插件清单
   preflight:
     runs-on: ubuntu-24.04
     outputs:
@@ -79,13 +79,13 @@ jobs:
         run: |
           python3 .github/gen-profile-doc.py \
             --manifest .github/build-plugins.json \
-            --output 档位插件清单.md
+            --output 插件清单.md
 
       - uses: actions/upload-artifact@v7
         with:
           name: profile-docs
           path: |
-            档位插件清单.md
+            插件清单.md
             capacity-report.json
           retention-days: 30
 
@@ -150,7 +150,7 @@ jobs:
             --profile-out "$RUNNER_TEMP/.profile" \
             --output .config
           EFFECTIVE_PROFILE=$(tr -d '[:space:]' < "$RUNNER_TEMP/.profile")
-          echo "[gen-config] 机型 $DEVICE / 档位 $EFFECTIVE_PROFILE"
+          echo "[gen-config] 机型 $DEVICE / 配置 $EFFECTIVE_PROFILE"
           echo "profile=$EFFECTIVE_PROFILE" >> "$GITHUB_OUTPUT"
           echo "===== .config (选中包) ====="
           grep '^CONFIG_PACKAGE_.*=y' .config | head -80

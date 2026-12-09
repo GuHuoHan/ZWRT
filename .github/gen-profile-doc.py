@@ -53,18 +53,18 @@ def main():
     groups_meta = m.get("groups", {})
     devs = m.get("device_profiles", {})
     storage = m.get("device_storage", {})
-    sim_devs = m.get("sim_devices", [])
+    sim_devs = m.get("sim_devices", [])  # 兼容旧 manifest 字段，当前为空
 
     L = []
-    L.append("# ZWRT 固件档位插件清单")
+    L.append("# ZWRT 固件插件清单")
     L.append("")
     L.append("> 本文档由 `.github/gen-profile-doc.py` 从 `.github/build-plugins.json` 自动生成，与编译配置完全一致。")
     L.append("> 每次编译前会先跑 `.github/check-capacity.py` 校验各机型容量，不满足直接失败。")
     L.append("")
 
-    L.append("## 一、档位总览")
+    L.append("## 一、配置总览")
     L.append("")
-    L.append("| 档位 | 分组数 | 直装包数 | 说明 |")
+    L.append("| 配置 | 分组数 | 直装包数 | 说明 |")
     L.append("|---|---|---|---|")
     for profile in all_profiles(m):
         gs = m.get("profiles", {}).get(profile, [])
@@ -72,11 +72,11 @@ def main():
         L.append(f"| **{profile}** | {len(gs)} | {npkg} | {descs.get(profile, '')} |")
     L.append("")
 
-    L.append("## 二、每档插件明细")
+    L.append("## 二、插件明细")
     L.append("")
     global_ex = set(m.get("exclude_luci_apps", []))
     for profile in all_profiles(m):
-        L.append(f"### {profile} 档")
+        L.append(f"### {profile} 配置")
         L.append("")
         L.append(f"> {descs.get(profile, '')}")
         L.append("")
@@ -98,20 +98,16 @@ def main():
         L.append("---")
         L.append("")
 
-    L.append("## 三、机型档位分配")
+    L.append("## 三、机型配置分配")
     L.append("")
-    L.append("| 机型 | 档位 | 标称存储 | 说明 |")
+    L.append("| 机型 | 配置 | 标称存储 | 说明 |")
     L.append("|---|---|---|---|")
     for dev, prof in sorted(devs.items()):
         st = storage.get(dev, {})
         L.append(f"| `{dev}` | **{prof}** | {st.get('mib', '?')} MiB | {st.get('note', '')} |")
-    for dev in sim_devs:
-        st = storage.get(dev, {})
-        L.append(f"| `{dev}` | **sim**（附加档） | {st.get('mib', '?')} MiB | "
-                 f"{st.get('note', '')}；每次编译额外产出一份 sim 档固件 |")
     L.append("")
 
-    L.append("## 四、全局排除清单（任何档位都不安装）")
+    L.append("## 四、全局排除清单（不安装）")
     L.append("")
     reasons = m.get("_exclude_reason", {})
     L.append(f"<details><summary>排除的 {len(global_ex)} 个应用及原因</summary>")
