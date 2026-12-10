@@ -134,6 +134,22 @@ jobs:
             echo "FATAL: libffi 不在 packages feed 中，python3 会因缺 ffi.h 编译失败"
             exit 1
           fi
+          # Tailscale LuCI 界面（第三方 asvow/luci-app-tailscale，固定提交）：
+          # 上游 luci feed 不含此包，按作者官方方式在构建树内安装（不进提交源码）。
+          if ! grep -q '^CONFIG_PACKAGE_luci-app-tailscale=n' .config 2>/dev/null; then
+            if [ ! -f package/luci-app-tailscale/Makefile ]; then
+              echo "Fetching luci-app-tailscale @534eb3f3acba..."
+              curl -fsSL --retry 5 \
+                "https://codeload.github.com/asvow/luci-app-tailscale/tar.gz/534eb3f3acba24dac4e6fee9fa33049b004ef121" \
+                | tar -xz -C package/
+              mv package/luci-app-tailscale-534eb3f3acba24dac4e6fee9fa33049b004ef121 \
+                 package/luci-app-tailscale
+            fi
+            # feed 版 tailscale 与 luci-app 自带的 init.d/uci 配置冲突去重（作者官方做法）
+            sed -i '/\/etc\/init\.d\/tailscale/d;/\/etc\/config\/tailscale/d;' \
+              feeds/packages/net/tailscale/Makefile 2>/dev/null || true
+            [ -f package/luci-app-tailscale/Makefile ] || { echo "FATAL: luci-app-tailscale 获取失败"; exit 1; }
+          fi
           echo "[feeds] update + install OK"
 
       - name: Generate config

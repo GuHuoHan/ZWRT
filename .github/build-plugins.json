@@ -19,11 +19,13 @@
       "adblock",
       "prism",
       "flowproxy",
-      "sec"
+      "sec",
+      "tailscale",
+      "wol"
     ]
   },
   "profile_desc": {
-    "sg350h": "SG350H 精简实用配置：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
+    "sg350h": "SG350H 精简实用配置：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具 + Tailscale 组网 + 网络唤醒（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
   },
   "groups": {
     "sqm": {
@@ -171,6 +173,20 @@
         "adblock-fast",
         "luci-app-adblock-fast"
       ]
+    },
+    "tailscale": {
+      "desc": "Tailscale 组网 (WireGuard Mesh 自控面, 配合自建 Headscale; 仅启用时占内存 ~30MB)",
+      "packages": [
+        "tailscale",
+        "luci-app-tailscale"
+      ]
+    },
+    "wol": {
+      "desc": "网络唤醒 (Wake-on-LAN, etherwake)",
+      "packages": [
+        "etherwake",
+        "luci-app-wol"
+      ]
     }
   },
   "all_groups": [
@@ -192,7 +208,9 @@
     "iptv",
     "pon",
     "smartdns",
-    "adblock"
+    "adblock",
+    "tailscale",
+    "wol"
   ],
   "group_size_estimate_mib": {
     "luci-core": 6.0,
@@ -213,7 +231,9 @@
     "storage": 4.0,
     "extras": 0.5,
     "smartdns": 1.5,
-    "adblock": 0.5
+    "adblock": 0.5,
+    "tailscale": 22.0,
+    "wol": 0.3
   },
   "device_storage": {
     "star_sg350h": {
