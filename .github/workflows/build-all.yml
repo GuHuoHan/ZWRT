@@ -150,6 +150,19 @@ jobs:
               feeds/packages/net/tailscale/Makefile 2>/dev/null || true
             [ -f package/luci-app-tailscale/Makefile ] || { echo "FATAL: luci-app-tailscale 获取失败"; exit 1; }
           fi
+          # EasyTier（dph5199278/luci-app-easytier-next，固定提交，从 LEDE 提取；
+          # 上游 feed 钉在旧提交不含此包。本体 easytier-next 用官方预编译二进制）。
+          if [ ! -f package/easytier-next/Makefile ]; then
+            echo "Fetching easytier-next + luci-app-easytier-next @80e47248515..."
+            curl -fsSL --retry 5 \
+              "https://codeload.github.com/dph5199278/luci-app-easytier-next/tar.gz/80e472485150f97e6d825a7149eaf1d91f50be36" \
+              | tar -xz -C package/ \
+                luci-app-easytier-next-80e472485150f97e6d825a7149eaf1d91f50be36/easytier-next \
+                luci-app-easytier-next-80e472485150f97e6d825a7149eaf1d91f50be36/luci-app-easytier-next \
+                --strip-components=1
+            [ -f package/easytier-next/Makefile ] && [ -f package/luci-app-easytier-next/Makefile ] \
+              || { echo "FATAL: easytier 包获取失败"; exit 1; }
+          fi
           echo "[feeds] update + install OK"
 
       - name: Generate config
