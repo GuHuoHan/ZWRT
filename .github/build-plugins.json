@@ -169,10 +169,14 @@
       ]
     },
     "adblock": {
-      "desc": "Adblock Fast 轻量 DNS 广告拦截（跑完即退出，低内存，配合 dnsmasq/SmartDNS）",
+      "desc": "Adblock Fast 轻量 DNS 广告拦截（跑完即退出，低内存，配合 SmartDNS）+ gawk/grep/sed/coreutils-sort 完整文本工具（加速规则解析，零常驻内存）",
       "packages": [
         "adblock-fast",
-        "luci-app-adblock-fast"
+        "luci-app-adblock-fast",
+        "gawk",
+        "grep",
+        "sed",
+        "coreutils-sort"
       ]
     },
     "tailscale": {
@@ -243,7 +247,7 @@
     "storage": 4.0,
     "extras": 0.5,
     "smartdns": 1.5,
-    "adblock": 0.5,
+    "adblock": 1.0,
     "tailscale": 22.0,
     "wol": 0.3,
     "easytier": 18.0
