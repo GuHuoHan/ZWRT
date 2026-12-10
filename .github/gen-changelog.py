@@ -612,6 +612,76 @@ def profile_overview():
     return out
 
 
+def upstream_defaults():
+    """生成「上游机型默认包含的组件」章节（放在插件清单之后）。
+
+    解析上游 target/linux/zte/zx279133/target.mk 的 DEFAULT_PACKAGES：
+    这些组件是上游 ZX279133 SoC 级默认定义（NPU 卸载 / 隧道 fastpath /
+    硬件加密配套），不属于 build-plugins.json 的插件清单所选，但也会
+    出现在固件里。为避免“清单里没有的组件是哪来的”疑问，此处自动列出。
+    已被插件清单选中的包（如 zx-sec-ctl）会去重不重复展示。
+    """
+    import json
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    mk_path = os.path.join(root, 'target', 'linux', 'zte', 'zx279133',
+                           'target.mk')
+    if not os.path.isfile(mk_path):
+        return []
+    pkgs = []
+    in_block = False
+    with open(mk_path, encoding='utf-8', errors='replace') as f:
+        for raw in f:
+            line = raw.strip()
+            if not in_block:
+                if line.startswith('DEFAULT_PACKAGES'):
+                    in_block = True
+                continue
+            if line.startswith('#') or not line:
+                continue
+            if line.endswith('\\'):
+                pkgs.append(line[:-1].strip())
+            else:
+                if line:
+                    pkgs.append(line)
+                break
+    pkgs = [p for p in pkgs if p]
+    if not pkgs:
+        return []
+
+    # 去掉插件清单已选中的包，避免重复罗列
+    manifest_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 'build-plugins.json')
+    selected = set()
+    try:
+        cfg = json.load(open(manifest_path, encoding='utf-8'))
+        for g in cfg.get('groups', {}).values():
+            selected.update(g.get('packages', []))
+    except Exception:
+        pass
+
+    kmods = sorted(p for p in pkgs if p.startswith('kmod-')
+                   and p not in selected)
+    tools = sorted(p for p in pkgs if not p.startswith('kmod-')
+                   and p not in selected)
+
+    out = ['## 上游默认包含的组件（非本清单所选）', '']
+    out.append('以下为上游机型定义（target.mk DEFAULT_PACKAGES）随 SoC 固件'
+               '默认装入的组件，主要是 NPU 硬件卸载与隧道 fastpath 配套，'
+               '不在上面的插件清单内，但也随固件提供：')
+    out.append('')
+    if tools:
+        out.append('- **用户可见组件**：`' + '、'.join(tools) + '`')
+    if kmods:
+        out.append(f'- **内核模块（{len(kmods)} 个）**：`' + '、'.join(kmods)
+                   + '`')
+    out.append('- 其中 WireGuard（luci-proto-wireguard / wireguard-tools /'
+               ' kmod-wireguard）为上游 NPU 隧道 fastpath 统一支持的一部分，'
+               '在 LuCI「网络 → 接口 → 添加新接口」中即可创建 WireGuard 隧道')
+    out.append('')
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--prev-tag', default='')
@@ -712,6 +782,10 @@ def main():
     ov = profile_overview()
     if ov:
         out.extend(ov)
+        out.append('')
+    ud = upstream_defaults()
+    if ud:
+        out.extend(ud)
         out.append('')
 
     with open(args.output, 'w', encoding='utf-8') as f:
