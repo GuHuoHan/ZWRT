@@ -761,10 +761,9 @@ def main():
     # 内容拆散重排，显示成"说明在前、文件名堆在末尾"的错乱样子）。
     out.append('### 固件附件说明')
     out.append('')
-    out.append('- 固件以附件形式随本次发布提供，附件名格式为：firmware-机型__版本号__文件名')
-    out.append('- 机型标识 = 厂商 + 型号（如 firmware-star_sg350h__…），一眼可分')
-    out.append('- 版本号 = 发布日期时间（如 20261210-2343），与本次 Release 标题数字一致；下载后可据此分辨新旧固件')
-    out.append('- squashfs-sysupgrade.bin —— 系统升级固件')
+    out.append('- 固件以附件形式随本次发布提供，附件名格式为：firmware-机型_版本号_类型（单下划线分隔）')
+    out.append('- 版本号 = 发布日期时间（如 20261211-1625），与本次 Release 标题数字一致；下载后可据此分辨新旧固件')
+    out.append('- sysupgrade.bin —— 系统升级固件')
     out.append('- initramfs.itb —— 初始化内存盘')
     out.append('- sha256sums —— 校验文件')
     out.append('')

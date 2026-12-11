@@ -248,17 +248,22 @@ jobs:
           mkdir -p upload
           while IFS= read -r -d '' f; do
             base="$(basename "$f")"
-            # build job 已加机型前缀 firmware-star_sg350h__；把版本号插到其后：
-            # firmware-star_sg350h__xxx.bin -> firmware-star_sg350h__<VER>__xxx.bin
-            new="${base/firmware-star_sg350h__/firmware-star_sg350h__${VER}__}"
-            cp -f "$f" "upload/${new}"
+            # 类型截短（去掉 immortalwrt-zte-zx279133-star_sg350h- 等冗长重复段），
+            # 统一重映射为：firmware-机型_版本号_类型（单下划线分隔）
+            case "$base" in
+              *squashfs-sysupgrade.bin) type="sysupgrade.bin" ;;
+              *initramfs.itb)           type="initramfs.itb" ;;
+              *sha256sums*)             type="sha256sums" ;;
+              *)                        type="$base" ;;
+            esac
+            cp -f "$f" "upload/firmware-star_sg350h_${VER}_${type}"
           done < <(find artifacts -type f \
                      \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0)
           find upload -type f | sort
           COUNT=$(find upload -type f | wc -l)
           [ "$COUNT" -gt 0 ] || { echo "ERROR: 没有固件被收集到"; exit 1; }
-          BAD=$(find upload -type f | grep -vE -- "-star_sg350h__${VER}__" | head)
-          [ -z "$BAD" ] || { echo "ERROR: 附件名缺机型标识或版本号: $BAD"; exit 1; }
+          BAD=$(find upload -type f | grep -vE -- "firmware-star_sg350h_${VER}_" | head)
+          [ -z "$BAD" ] || { echo "ERROR: 附件名缺机型或版本号: $BAD"; exit 1; }
           echo "附件机型+版本号校验通过，共 $COUNT 个"
 
       - name: Generate changelog (中文)
