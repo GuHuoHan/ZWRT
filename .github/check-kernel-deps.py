@@ -125,9 +125,12 @@ def main():
         for app in sorted(apps):
             if not app.startswith("luci-app-") or app in excluded:
                 continue
+            # 用完整传递闭包判定，不能只看直接依赖：
+            # 例如 luci-app-X -> luci-lib-Y -> kmod-foo，直接依赖里没有 kmod-foo，
+            # 只查 deps_of(app) 会漏掉中间链路引入的不可用内核模块。
             cl = closure(app)
             bad = []
-            for k in deps_of(app):
+            for k in cl:
                 key = k[5:] if k.startswith("kmod-") else k
                 if k.startswith("kmod-") and key in unusable:
                     bad.append(f"{k} (需 CONFIG_{unusable[key][0]})")
@@ -172,7 +175,9 @@ def main():
             log(f"外部内核模块包检查通过（{len(blocked)} 个未验证外部 kmod，无遗漏）")
     else:
         log("未提供依赖索引 (--luci-index / --pkg-index)，跳过闭包校验")
-        log("提示：执行 .github/build-dep-index.py 生成索引后可做完整校验")
+        log("说明：SG350H 只按 build-plugins.json 明确列出的包构建，未用 @luci-all-apps 全量集合，")
+        log("      exclude_luci_apps 的遗漏不会拉入任何包，故此处不阻断编译。")
+        log("      如需完整闭包校验，请先用 feeds 生成 luci/pkg 依赖索引再传 --luci-index/--pkg-index。")
 
     # 顺带打印排除清单摘要
     log(f"当前 exclude_luci_apps 共 {len(excluded)} 项：")

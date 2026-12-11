@@ -6,13 +6,13 @@ ZWRT 编译前容量校验
     python3 .github/check-capacity.py --manifest .github/build-plugins.json
 
 原理:
-    1. 从 manifest 读取每机型的存储容量 (device_storage) 与各插件分组体积估算
+    1. 从 manifest 读取 SG350H 的存储容量 (device_storage) 与各插件分组体积估算
        (group_size_estimate_mib)。
-    2. 对每个机型按 device_profiles 选档，累加分团体积估算 = 固件 rootfs 估算。
+    2. 按 device_profiles 指定的配置累加分组体积估算 = 固件 rootfs 估算。
     3. 可用空间 = 存储容量 x 可用系数 (扣掉 UBI/元数据/双槽冗余)。
     4. 估算 > 可用空间 => 报错退出 (非 0)，阻断编译。
 
-输出同时是更新日志开头的"档位分配列表"。
+本项目只构建 SG350H 单机型，不存在多档位/多机型分配。
 """
 
 import argparse
@@ -39,7 +39,7 @@ def log(msg):
 
 
 def profile_size(manifest, groups, profile, luci_app_count):
-    """估算某档位的 rootfs 体积 (MiB)。"""
+    """估算指定机型配置的 rootfs 体积 (MiB)。"""
     sizes = manifest.get("group_size_estimate_mib", {})
     total = 0.0
     for g in groups.get(profile, []):
@@ -63,7 +63,6 @@ def main():
     groups = m.get("profiles", {})
     devs = m.get("device_profiles", {})
     storage = m.get("device_storage", {})
-    sim_devices = m.get("sim_devices", [])
 
     rows = []
     problems = []
@@ -94,34 +93,8 @@ def main():
             "note": st.get("note", ""),
         })
 
-    # sim 档附加机型
-    for device in sim_devices:
-        profile = "sim"
-        st = storage.get(device)
-        if not st:
-            continue
-        total_mib = float(st["mib"])
-        ratio = USABLE_RATIO.get(device, USABLE_RATIO["default"])
-        usable = total_mib * ratio - SAFETY_MARGIN_MIB
-        need = profile_size(m, groups, profile, args.luci_app_count)
-        ok = need <= usable
-        if not ok:
-            problems.append(
-                f"{device} (sim 附加档): 估算 {need:.1f} MiB > 可用 {usable:.1f} MiB"
-            )
-        rows.append({
-            "device": device,
-            "profile": "sim",
-            "storage_mib": total_mib,
-            "usable_mib": round(usable, 1),
-            "need_mib": round(need, 1),
-            "free_mib": round(usable - need, 1),
-            "ok": ok,
-            "note": st.get("note", "") + " / sim 附加档",
-        })
-
     lines = []
-    lines.append("| 机型 | 档位 | 标称存储 | 可用空间 | 估算体积 | 余量 | 校验 |")
+    lines.append("| 机型 | 配置 | 标称存储 | 可用空间 | 估算体积 | 余量 | 校验 |")
     lines.append("|---|---|---|---|---|---|---|")
     for r in rows:
         lines.append(

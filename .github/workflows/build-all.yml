@@ -43,8 +43,11 @@ jobs:
             echo "::warning::无法获取上游 fxfall/ZWRT/master 的 sha，跳过同步校验"
             exit 0
           fi
-          git fetch --no-tags --depth=1 origin \
-            "https://github.com/fxfall/ZWRT.git:$UPSTREAM_SHA" 2>/dev/null || true
+          # 修正：git fetch 的第一个参数是仓库，第二个是 refspec（可只写 commit SHA）。
+          # 旧写法把 "URL:SHA" 整体当作 origin 的 refspec，语法非法且被 || true 吞掉，
+          # 导致上游对象永远取不回来、同步校验形同虚设。
+          git fetch --no-tags --depth=1 \
+            https://github.com/fxfall/ZWRT.git "$UPSTREAM_SHA" 2>/dev/null || true
           if git cat-file -e "$UPSTREAM_SHA^{commit}" 2>/dev/null; then
             if git merge-base --is-ancestor "$UPSTREAM_SHA" origin/master; then
               echo "[upstream-check] OK: master 已包含上游最新提交 $UPSTREAM_SHA"
@@ -200,19 +203,19 @@ jobs:
           mkdir -p artifacts
           find bin/targets -type f \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) \
             -exec cp -v {} artifacts/ \;
-          # 附件名带机型标识，供 publish 与用户辨认
+          # 中间产物名带机型标识（单下划线），供 publish 步骤统一重命名为短格式
           mkdir -p upload
           while IFS= read -r -d '' f; do
-            cp -f "$f" "upload/firmware-${DEVICE}__$(basename "$f")"
+            cp -f "$f" "upload/firmware-${DEVICE}_$(basename "$f")"
           done < <(find artifacts -maxdepth 1 -type f \
                      \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0)
           ls -lh upload/
           COUNT=$(find upload -type f | wc -l)
           echo "collected files: $COUNT"
           [ "$COUNT" -gt 0 ] || { echo "ERROR: 没有固件产物"; exit 1; }
-          BAD=$(find upload -type f | grep -vE -- '-star_sg350h__' | head)
-          [ -z "$BAD" ] || { echo "ERROR: 附件名缺机型标识: $BAD"; exit 1; }
-          echo "附件机型标识校验通过"
+          BAD=$(find upload -type f | grep -vE -- "firmware-${DEVICE}_" | head)
+          [ -z "$BAD" ] || { echo "ERROR: 中间产物名缺机型标识: $BAD"; exit 1; }
+          echo "中间产物机型标识校验通过"
 
       - uses: actions/upload-artifact@v7
         with:

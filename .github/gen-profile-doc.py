@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-生成「各档位插件清单」Markdown。
+生成 SG350H「插件清单」Markdown。
 
 用法:
-    python3 .github/gen-profile-doc.py --manifest .github/build-plugins.json --output 档位插件清单.md
+    python3 .github/gen-profile-doc.py --manifest .github/build-plugins.json --output 插件清单.md
 
 用途:
-    - 明确写出每一档包含哪些插件分组、每个分组包含哪些包
+    - 明确写出 SG350H 包含哪些插件分组、每个分组包含哪些包
     - 明确写出被排除的插件及原因
     - 输出到编译产物的更新日志开头
+
+本项目只构建 SG350H 单机型，不存在多档位。
 """
 
 import argparse
@@ -17,7 +19,7 @@ import sys
 
 
 def resolve(manifest, profile):
-    """展开某档位 -> 分组 -> 包列表。"""
+    """展开机型配置 -> 分组 -> 包列表。"""
     groups = manifest.get("groups", {})
     out = []
     for g in manifest.get("profiles", {}).get(profile, []):
@@ -36,7 +38,7 @@ def resolve(manifest, profile):
 
 
 def all_profiles(manifest):
-    """输出 manifest 中实际存在的所有档位（本次仅 sg350h）。"""
+    """输出 manifest 中实际存在的机型配置（当前仅 sg350h）。"""
     return list(manifest.get("profiles", {}).keys())
 
 
@@ -53,18 +55,17 @@ def main():
     groups_meta = m.get("groups", {})
     devs = m.get("device_profiles", {})
     storage = m.get("device_storage", {})
-    sim_devs = m.get("sim_devices", [])  # 兼容旧 manifest 字段，当前为空
 
     L = []
-    L.append("# ZWRT 固件插件清单")
+    L.append("# ZWRT SG350H 固件插件清单")
     L.append("")
     L.append("> 本文档由 `.github/gen-profile-doc.py` 从 `.github/build-plugins.json` 自动生成，与编译配置完全一致。")
-    L.append("> 每次编译前会先跑 `.github/check-capacity.py` 校验各机型容量，不满足直接失败。")
+    L.append("> 每次编译前会先跑 `.github/check-capacity.py` 校验 SG350H 容量，不满足直接失败。")
     L.append("")
 
     L.append("## 一、配置总览")
     L.append("")
-    L.append("| 配置 | 分组数 | 直装包数 | 说明 |")
+    L.append("| 机型配置 | 分组数 | 直装包数 | 说明 |")
     L.append("|---|---|---|---|")
     for profile in all_profiles(m):
         gs = m.get("profiles", {}).get(profile, [])
@@ -76,7 +77,7 @@ def main():
     L.append("")
     global_ex = set(m.get("exclude_luci_apps", []))
     for profile in all_profiles(m):
-        L.append(f"### {profile} 配置")
+        L.append(f"### {profile} 机型配置")
         L.append("")
         L.append(f"> {descs.get(profile, '')}")
         L.append("")
@@ -98,7 +99,7 @@ def main():
         L.append("---")
         L.append("")
 
-    L.append("## 三、机型配置分配")
+    L.append("## 三、目标机型")
     L.append("")
     L.append("| 机型 | 配置 | 标称存储 | 说明 |")
     L.append("|---|---|---|---|")

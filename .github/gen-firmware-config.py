@@ -7,15 +7,17 @@ ZWRT 固件配置生成器
 用法:
     gen-firmware-config.py \
         --manifest .github/build-plugins.json \
-        --profile full \
-        --groups iptv,pon \
-        --packages extra-pkg-1,extra-pkg-2 \
-        --luci-apps-dir feeds/luci \
+        --profile sg350h \
         --device star_sg350h \
+        --luci-apps-dir feeds/luci \
         --output .config
 
 优先级:
     --packages  >  --groups  >  --profile  >  manifest.default_profile
+
+说明:
+    本项目只构建 SG350H 单机型，profile 固定为 sg350h，不存在多档位。
+    --groups / --packages 仅用于临时手工调试，CI 正常构建不会使用。
 
 特殊包名:
     @luci-all-apps   展开为 luci feed 中全部 luci-app-* (完整 LuCI)
@@ -76,7 +78,7 @@ def collect(manifest, args, luci_apps):
         profile = args.profile
         if profile not in profiles:
             log(f"警告: profile '{profile}' 不存在，回退到 default_profile")
-            profile = manifest.get("default_profile", "mid")
+            profile = manifest.get("default_profile", "sg350h")
         selected = list(profiles[profile])
         log(f"使用显式 profile '{profile}' -> 分组 {selected}")
     else:
@@ -86,11 +88,11 @@ def collect(manifest, args, luci_apps):
         if profile:
             log(f"机型 {args.device} 自动匹配 profile '{profile}'")
         else:
-            profile = manifest.get("default_profile", "mid")
+            profile = manifest.get("default_profile", "sg350h")
             log(f"机型 {args.device} 无专用配置, 使用 default_profile '{profile}'")
         if profile not in profiles:
             log(f"警告: profile '{profile}' 不存在，回退到第一个可用 profile")
-            profile = next(iter(profiles), "mid")
+            profile = next(iter(profiles), "sg350h")
         selected = list(profiles[profile])
         log(f"使用 profile '{profile}' -> 分组 {selected}")
 
@@ -145,7 +147,7 @@ def main():
     ap.add_argument("--device", default="")
     ap.add_argument("--output", default="")
     ap.add_argument("--profile-out", default="",
-                    help="把实际生效的档位写入该文件（供 CI 用于命名产物）")
+                    help="把实际生效的机型配置名写入该文件（供 CI 记录用）")
     args = ap.parse_args()
 
     manifest = load_manifest(args.manifest)
@@ -174,12 +176,12 @@ def main():
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)
 
-    # 实际生效的档位：CI 用它给产物命名，保证文件名里能分清 slim/sim/mid
+    # 实际生效的机型配置名：CI 记录用（当前固定为 sg350h）
     if args.profile_out:
         with open(args.profile_out, "w", encoding="utf-8") as fh:
             fh.write(profile + "\n")
 
-    log(f"共 {len(packages)} 个包, {len(configs)} 条附加配置, 生效档位: {profile}")
+    log(f"共 {len(packages)} 个包, {len(configs)} 条附加配置, 机型配置: {profile}")
     print(text, end="")
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ZWRT 编译前同步上游校验
 #
-# 上游仓库: fxfall/ZWRT (本仓库 HDBFX/ZWRT 是它的 fork)
+# 上游仓库: fxfall/ZWRT (本仓库 GuHuoHan/ZWRT 是它的 fork)
 #
 # 两级校验：
 #   1) master 必须已包含上游 fxfall/ZWRT 的最新提交
