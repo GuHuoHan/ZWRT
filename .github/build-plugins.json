@@ -22,11 +22,12 @@
       "sec",
       "tailscale",
       "wol",
-      "easytier"
+      "easytier",
+      "upnp"
     ]
   },
   "profile_desc": {
-    "sg350h": "SG350H 精简实用配置：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具 + Tailscale 组网 + EasyTier 组网 + 网络唤醒（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
+    "sg350h": "SG350H 精简实用配置：LuCI 基础 + 系统增强 + PON + IPTV + NPU 限速 + Samba + KMS/硬盘省电 + 主题 + SmartDNS + Adblock Fast + Prism 透明代理 + FlowProxy 分流 + 安全工具 + Tailscale 组网 + EasyTier 组网 + 网络唤醒 + UPnP 端口映射（不含 ZTE Mesh / Passwall / OpenClash / 下载）"
   },
   "groups": {
     "sqm": {
@@ -202,6 +203,13 @@
       "config": [
         "CONFIG_PACKAGE_easytier-next_EASYTIER_INCLUDE_WEBCONSOLE=n"
       ]
+    },
+    "upnp": {
+      "desc": "UPnP 自动端口映射 (miniupnpd, 游戏主机/BT P2P 打洞用; 内网设备可自行申请开放端口)",
+      "packages": [
+        "miniupnpd",
+        "luci-app-upnp"
+      ]
     }
   },
   "all_groups": [
@@ -226,7 +234,8 @@
     "adblock",
     "tailscale",
     "wol",
-    "easytier"
+    "easytier",
+    "upnp"
   ],
   "group_size_estimate_mib": {
     "luci-core": 6.0,
@@ -250,7 +259,8 @@
     "adblock": 1.0,
     "tailscale": 22.0,
     "wol": 0.3,
-    "easytier": 18.0
+    "easytier": 18.0,
+    "upnp": 0.5
   },
   "device_storage": {
     "star_sg350h": {
