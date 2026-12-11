@@ -240,17 +240,26 @@ jobs:
 
       - name: Collect firmware
         run: |
+          # 版本号 = 发布标题里的日期串，全链路只生成一次，供文件名/TAG/标题共用。
+          # 这样下载到本地的文件名带版本号，一眼可分新旧，且与 Release 标题数字一致。
+          VER="$(date +%Y%m%d-%H%M)"
+          echo "FW_VER=$VER" >> "$GITHUB_ENV"
+          echo "本次固件版本号: $VER"
           mkdir -p upload
           while IFS= read -r -d '' f; do
-            cp -f "$f" "upload/$(basename "$f")"
+            base="$(basename "$f")"
+            # build job 已加机型前缀 firmware-star_sg350h__；把版本号插到其后：
+            # firmware-star_sg350h__xxx.bin -> firmware-star_sg350h__<VER>__xxx.bin
+            new="${base/firmware-star_sg350h__/firmware-star_sg350h__${VER}__}"
+            cp -f "$f" "upload/${new}"
           done < <(find artifacts -type f \
                      \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0)
           find upload -type f | sort
           COUNT=$(find upload -type f | wc -l)
           [ "$COUNT" -gt 0 ] || { echo "ERROR: 没有固件被收集到"; exit 1; }
-          BAD=$(find upload -type f | grep -vE -- '-star_sg350h__' | head)
-          [ -z "$BAD" ] || { echo "ERROR: 附件名缺机型标识: $BAD"; exit 1; }
-          echo "附件机型标识校验通过，共 $COUNT 个"
+          BAD=$(find upload -type f | grep -vE -- "-star_sg350h__${VER}__" | head)
+          [ -z "$BAD" ] || { echo "ERROR: 附件名缺机型标识或版本号: $BAD"; exit 1; }
+          echo "附件机型+版本号校验通过，共 $COUNT 个"
 
       - name: Generate changelog (中文)
         run: |
@@ -267,7 +276,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_NUM: ${{ github.run_number }}
         run: |
-          TAG="fw-all-$(date +%Y%m%d)-$(date +%H%M)-${RUN_NUM}"
+          # 与上传文件名共用同一个版本号（Collect firmware 步骤写入 FW_VER）。
+          VER="$FW_VER"
+          [ -n "$VER" ] || { echo "ERROR: FW_VER 未设置"; exit 1; }
+          TAG="fw-all-${VER}-${RUN_NUM}"
+          TITLE="ZTE SG350H 固件 ${VER}"
+          echo "发布 TAG: $TAG | 标题: $TITLE"
           mapfile -d '' ASSETS < <(find upload -type f \
             \( -name '*.bin' -o -name '*.itb' -o -name '*sha256sums*' \) -print0 | sort -z)
           TOTAL=${#ASSETS[@]}
@@ -275,11 +289,11 @@ jobs:
           [ "$TOTAL" -gt 0 ] || { echo "ERROR: 没有可上传附件"; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              --title "ZTE SG350H 固件 $(date +%Y%m%d-%H%M)" \
+              --title "$TITLE" \
               --notes-file changelog.md \
               --target "$GITHUB_SHA"
           else
-            gh release edit "$TAG" --title "ZTE SG350H 固件 $(date +%Y%m%d-%H%M)" --notes-file changelog.md
+            gh release edit "$TAG" --title "$TITLE" --notes-file changelog.md
           fi
           BATCH=6
           for ((i=0; i<TOTAL; i+=BATCH)); do
