@@ -160,13 +160,10 @@
       ]
     },
     "smartdns": {
-      "desc": "SmartDNS 本地 DNS 服务器（缓存/测速/防污染，加密上游配合 dnsmasq）",
+      "desc": "SmartDNS 本地 DNS 服务器（缓存/测速/防污染，加密上游配合 dnsmasq；含 LuCI WebUI，可在网页配置拦截/缓存/上游）",
       "packages": [
         "smartdns",
         "luci-app-smartdns"
-      ],
-      "config": [
-        "CONFIG_PACKAGE_luci-app-smartdns_INCLUDE_WebUI=n"
       ]
     },
     "adblock": {
@@ -195,13 +192,10 @@
       ]
     },
     "easytier": {
-      "desc": "EasyTier 去中心化组网 (Rust Mesh VPN, 纯 P2P 无控制面; 本体用官方预编译二进制 v2.6.4, Web 控制台已关, 由 LuCI 管理)",
+      "desc": "EasyTier 去中心化组网 (Rust Mesh VPN, 纯 P2P 无控制面; 本体用官方预编译二进制 v2.6.4, 保留 Web 控制台 + LuCI 管理)",
       "packages": [
         "easytier-next",
         "luci-app-easytier-next"
-      ],
-      "config": [
-        "CONFIG_PACKAGE_easytier-next_EASYTIER_INCLUDE_WEBCONSOLE=n"
       ]
     },
     "upnp": {
