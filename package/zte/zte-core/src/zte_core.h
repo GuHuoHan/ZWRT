@@ -97,11 +97,13 @@ struct zte_npu_flows_req {
 #define ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED	(1U << 2)
 #define ZTE_NPU_QOS_F_NAT66_ENABLED	(1U << 3)
 #define ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED (1U << 4)
+#define ZTE_NPU_QOS_F_QUEUE_SPLIT	(1U << 5)
 #define ZTE_NPU_QOS_F_ALL_MASK		(ZTE_NPU_QOS_F_SQM_ENABLED | \
 					 ZTE_NPU_QOS_F_POLICE_ENABLED | \
 					 ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED | \
 					 ZTE_NPU_QOS_F_NAT66_ENABLED | \
-					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
+					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED | \
+					 ZTE_NPU_QOS_F_QUEUE_SPLIT)
 
 struct zte_npu_qos_shaper_entry {
 	char  ifname[16];
@@ -390,11 +392,20 @@ struct zte_npu_sqm_mac_snap_req {
 #define ZTE_NPU_CTL_IOC_SQM_MAC_SNAP	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x09, struct zte_npu_sqm_mac_snap_req)
 #endif
 
+#ifndef ZTE_NPU_QOS_F_QUEUE_SPLIT
+#define ZTE_NPU_QOS_F_QUEUE_SPLIT	(1U << 5)
+#endif
+
 #define ZTE_NPU_CTL_DEV_DEFAULT		"/dev/zx279133-ctl"
-#define ZTE_OAF_DB_DEFAULT_PATH		"/usr/share/sqm-npu/oaf.db"
+#define ZTE_OAF_DB_DEFAULT_PATH		"/etc/sqm-npu/oaf.db"
 #define ZTE_CUSTOM_OAF_DEFAULT_PATH	"/etc/sqm-npu/custom_oaf.cfg"
 #define ZTE_SQM_APPS_MAP_PATH		"/tmp/run/sqm-npu-apps.map"
 #define ZTE_SQM_APPS_JSON_PATH		"/tmp/run/sqm-npu-apps.json"
+/* ZOAF v3 optional icon pack: extracted from the user's oaf.db into tmpfs,
+ * served to LuCI through /www/luci-static/resources/zte-sqm-icons symlink. */
+#define ZTE_OAF_ICON_DIR_PATH		"/tmp/run/sqm-npu-icons"
+#define ZTE_OAF_ICON_SPRITE_NAME	"sprite.webp"
+#define ZTE_OAF_ICON_APPS_NAME		"apps.json"
 
 /* Dynamic bounds-checked string/JSON builder */
 struct zc_buf {
@@ -415,6 +426,7 @@ void zc_buf_printf(struct zc_buf *b, const char *fmt, ...)
 
 /* Integrity & timing utility helpers */
 void zc_secure_zero(void *ptr, size_t len);
+uint32_t zc_crc32_ieee_update(uint32_t state, const uint8_t *buf, size_t len);
 uint32_t zc_crc32_ieee(const uint8_t *buf, size_t len);
 uint64_t zc_mono_ns(void);
 
@@ -426,6 +438,7 @@ const char *zc_root_prefix(void);
 const char *zc_rel_path(const char *abs_path, char *buf, size_t buf_sz);
 
 int zc_npu_ctl_open(bool writable);
+void zc_npu_ctl_close(int fd);
 int zc_npu_ctl_ioctl(int fd, unsigned long req, void *arg);
 int zc_npu_ctl_call(unsigned long req, void *arg, bool writable);
 int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len);
@@ -486,8 +499,28 @@ struct zc_oaf_load_stats {
 	uint32_t custom_lines;
 };
 
+struct zc_oaf_db_info {
+	bool     present;
+	bool     valid;
+	uint32_t ver;
+	uint64_t size;
+	uint32_t app_count;
+	uint32_t domains;
+	uint32_t sigs;
+	uint32_t crc;		/* payload CRC32, also used as icon-pack cache token */
+	bool     has_icons;	/* ZOAF v3 icon pack present and validated */
+	uint32_t icon_bytes;	/* sprite.webp + apps.json raw bytes */
+	int      err_code;
+};
+
 const char *zc_oaf_cat_name(uint8_t cat_id);
+int zc_oaf_inspect_db(const char *db_path, struct zc_oaf_db_info *info_out);
+/* Extract the optional ZOAF v3 icon pack from oaf.db into dir_path (tmpfs).
+ * Returns 0 on success (no icon pack => stale files removed), negative errno on failure. */
+int zc_oaf_export_icons(const char *db_path, const char *dir_path);
+void zc_oaf_remove_icons(const char *dir_path);
 int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat);
+void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat);
 void zc_oaf_catalog_free(struct zc_oaf_catalog *cat);
 void zc_oaf_resolve_label(const struct zc_oaf_catalog *cat,
 			  uint16_t app_id, uint8_t fallback_cat,
@@ -500,11 +533,12 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 			  const char *custom_path, bool enable_custom,
 			  struct zc_buf *cmd_out,
 			  struct zc_buf *dnsmasq_out,
-			  struct zc_oaf_load_stats *stats_out);
+			  struct zc_oaf_load_stats *stats_out,
+			  struct zc_oaf_catalog *cat_out);
 
 /* Low-wear UBIFS daily behavior history (.zbh sparse binary + tmpfs delta base) */
 #define SQM_HIST_DIR_PATH		"/etc/sqm-npu/history"
-#define SQM_HIST_LOCK_PATH		"/etc/sqm-npu/history/.zbh.lock"
+#define SQM_HIST_LOCK_PATH		"/var/run/sqm-npu-hist.lock"
 #define SQM_HIST_BASE_PATH		"/var/run/sqm-npu-hist.base"
 #define SQM_HIST_FLAG_PATH		"/var/run/sqm-npu-hist.flag"
 #define SQM_HIST_MAX_MACS		128U
@@ -579,12 +613,14 @@ int sqm_hist_clear_range(uint32_t start_ymd, uint32_t end_ymd,
 			 bool *includes_today_out);
 int sqm_hist_clear_today_mac(const uint8_t mac[6]);
 int sqm_hist_lock_acquire(void);
+int sqm_hist_lock_acquire_shared(void);
 void sqm_hist_lock_release(int tok);
 
 /* Multi-call applet entry points */
 int npu_qos_main(int argc, char **argv);
 int zte_client_limits_main(int argc, char **argv);
 int zx279133_wan_ports_main(int argc, char **argv);
+bool zc_is_usb_wan_ifname(const char *ifname);
 void zc_sqm_append_mac_apps_cat_json(const struct zc_oaf_catalog *app_cat,
 				     const struct sqm_hist_mac *mr,
 				     struct zc_buf *jb);

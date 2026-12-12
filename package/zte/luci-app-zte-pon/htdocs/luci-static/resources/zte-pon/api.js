@@ -1,10 +1,60 @@
 'use strict';
 'require baseclass';
 'require fs';
+'require rpc';
 'require ui';
 
-var CSS_ID = 'zpon-stylesheet-v3';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css');
+var CSS_ID = 'zpon-stylesheet-v3-r10';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-10';
+
+var MGR_RPC_METHODS = {
+	'status-json': 'status_json',
+	'bind-context': 'bind_context',
+	'l2br-json': 'l2br_json',
+	'l2br': 'l2br',
+	'status': 'status',
+	'events': 'events',
+	'hw-regs': 'hw_regs',
+	'capture-omci': 'capture_omci',
+	'capture-omci-json': 'capture_omci_json',
+	'apply': 'apply',
+	'reinit': 'reinit',
+	'register': 'register',
+	'stop': 'stop',
+	'calibrate': 'calibrate',
+	'sync-factory': 'sync_factory',
+	'backup-param': 'backup_param',
+	'backup-calib': 'backup_calib',
+	'collect-debug': 'collect_debug'
+};
+
+var BIND_RPC_METHODS = {
+	'bind-wan': 'bind_wan',
+	'bind-iptv': 'bind_iptv',
+	'bind-bridge': 'bind_bridge',
+	'unbind-bridge': 'unbind_bridge'
+};
+
+var rpcCache = {};
+
+function getMgrRpc(methodName, params) {
+	if (!rpcCache[methodName]) {
+		rpcCache[methodName] = rpc.declare({
+			object: 'luci.zte-pon',
+			method: methodName,
+			params: params || [],
+			expect: { '': {} }
+		});
+	}
+	return rpcCache[methodName];
+}
+
+var callCleanupDownload = rpc.declare({
+	object: 'luci.zte-pon',
+	method: 'cleanup_download',
+	params: ['path'],
+	expect: { '': {} }
+});
 
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
@@ -29,17 +79,27 @@ function parseJsonSafe(raw, fallback) {
 	}
 }
 
-function execMgr(cmd) {
-	return fs.exec('/usr/sbin/zte-pon-mgr', [cmd]).then(function(res) {
-		var code = (res && typeof res.code === 'number') ? res.code : 0;
-		var stdout = (res && typeof res.stdout === 'string') ? res.stdout : '';
-		var stderr = (res && typeof res.stderr === 'string') ? res.stderr.trim() : '';
+function unwrapMgrResp(cmd, res) {
+	if (!res || typeof res !== 'object' || typeof res.code !== 'number')
+		throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(cmd));
 
-		if (code !== 0) {
-			var msg = stderr || stdout.trim() || ('zte-pon-mgr ' + cmd + ' exited with code ' + code);
-			throw new Error(msg);
-		}
-		return stdout;
+	var code = res.code;
+	var stdout = (typeof res.stdout === 'string') ? res.stdout : '';
+	var stderr = (typeof res.stderr === 'string') ? res.stderr.trim() : '';
+
+	if (code !== 0) {
+		var msg = stderr || stdout.trim() || ('zte-pon-mgr ' + cmd + ' exited with code ' + code);
+		throw new Error(msg);
+	}
+	return stdout;
+}
+
+function execMgr(cmd) {
+	var method = MGR_RPC_METHODS[cmd];
+	if (!method)
+		return Promise.reject(new Error('Unsupported zte-pon-mgr command: ' + cmd));
+	return getMgrRpc(method)().then(function(res) {
+		return unwrapMgrResp(cmd, res);
 	});
 }
 
@@ -60,6 +120,112 @@ function execMgrJson(cmd, fallback) {
 	});
 }
 
+function serializeBindReq(params) {
+	var src = (params && typeof params === 'object') ? params : {};
+	var lines = [];
+	Object.keys(src).forEach(function(key) {
+		if (!/^[a-z0-9_]+$/.test(key))
+			return;
+		var raw = src[key];
+		if (raw === null || raw === undefined)
+			return;
+		var val;
+		if (typeof raw === 'boolean')
+			val = raw ? '1' : '0';
+		else if (Array.isArray(raw))
+			val = raw.join(' ');
+		else
+			val = String(raw);
+		val = val.replace(/[\r\n]+/g, '');
+		lines.push(key + '=' + val);
+	});
+	return lines.join('\n') + '\n';
+}
+
+function defaultBindContext() {
+	return {
+		ok: false,
+		pon_dev: 'pon',
+		iptv_installed: false,
+		dsa_reserved_vids: [59, 60, 61, 62],
+		max_l2_bridges: 4,
+		unmanaged_pon_bridge_count: 0,
+		firewall_wan_zone_exists: false,
+		br_lan_section: '',
+		br_lan_name: 'br-lan',
+		br_lan_vlan_filtering: false,
+		br_lan_ports: [],
+		pulled_ports: [],
+		managed_bridges: [],
+		lan_pool: [],
+		custom_l3_ifaces: [],
+		wan: {
+			exists: false,
+			auto: true,
+			device: '',
+			proto: '',
+			username: '',
+			has_password: false,
+			ipv6: '',
+			wan6_exists: false,
+			wan6_bound: false,
+			firewall_zone: '',
+			in_firewall_wan: false,
+			wan6_in_firewall_wan: false
+		},
+		iptv: {
+			installed: false,
+			enabled: false,
+			mode: '',
+			wan_dev: '',
+			vlan_id: '',
+			mcast_vlan: '',
+			br_iptv_ports: [],
+			active_pon_devs: []
+		}
+	};
+}
+
+function fetchBindContext(fallback) {
+	if (arguments.length >= 1)
+		return execMgrJson('bind-context', fallback);
+	return execMgrJson('bind-context').then(function(res) {
+		if (!res || !res.ok)
+			throw new Error((res && res.error) || _('Failed to load PON binding context'));
+		return res;
+	});
+}
+
+function execBindAction(subcmd, params) {
+	var method = BIND_RPC_METHODS[subcmd];
+	if (!method)
+		return Promise.reject(new Error('Unsupported zte-pon-mgr bind command: ' + subcmd));
+	var payload = serializeBindReq(params);
+	return getMgrRpc(method, ['payload'])(payload).then(function(res) {
+		var out = unwrapMgrResp(subcmd, res);
+		var parsed = parseJsonSafe(out, null);
+		if (parsed === null)
+			throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(subcmd));
+		return parsed;
+	});
+}
+
+function bindWan(params) {
+	return execBindAction('bind-wan', params);
+}
+
+function bindIptv(params) {
+	return execBindAction('bind-iptv', params);
+}
+
+function bindBridge(params) {
+	return execBindAction('bind-bridge', params);
+}
+
+function unbindBridge(params) {
+	return execBindAction('unbind-bridge', params);
+}
+
 function downloadTmpFile(tmpPath, filename) {
 	return fs.read_direct(tmpPath, 'blob').then(function(blob) {
 		var url = window.URL.createObjectURL(blob);
@@ -73,7 +239,7 @@ function downloadTmpFile(tmpPath, filename) {
 			document.body.removeChild(a);
 			window.URL.revokeObjectURL(url);
 		}, 1500);
-		return fs.remove(tmpPath).catch(function() {});
+		return callCleanupDownload(tmpPath).catch(function() {});
 	});
 }
 
@@ -261,6 +427,13 @@ return baseclass.extend({
 	parseJsonSafe: parseJsonSafe,
 	execMgr: execMgr,
 	execMgrJson: execMgrJson,
+	defaultBindContext: defaultBindContext,
+	fetchBindContext: fetchBindContext,
+	execBindAction: execBindAction,
+	bindWan: bindWan,
+	bindIptv: bindIptv,
+	bindBridge: bindBridge,
+	unbindBridge: unbindBridge,
 	downloadTmpFile: downloadTmpFile,
 	notify: notify,
 	flagOn: flagOn,

@@ -126,7 +126,7 @@ static const struct me_spec g_me_specs[] = {
 	  { A_RW_REQ(1,2,0), A_RW_REQ(2,1,2), A_RW_REQ(3,1,3), A_RW_REQ(4,2,4),
 	    A_RW_REQ(5,2,6), A_RW_REQ(6,2,8), A_RW_REQ(7,1,10), A_RW_REQ(8,1,11),
 	    A_RW_REQ(9,1,12), A_RO(10,6), A_RW_DEF2(11,0xff,0xff),
-	    A_RW_DEF2(12,0xff,0xff), A_RW_OPT(13,1,13), A_END } },
+	    A_RW_DEF2(12,0xff,0xff), A_RW_OPT(13,1,13), A_RW_DEF1(14,0), A_END } },
 	{ 48, ORIGIN_ONU, ACTS_GET,
 	  { A_RO_RT(1,24), A_RO_DEF1(2,4), A_END } },
 	{ 49, ORIGIN_ONU, ACTS_ONU_RW | ACT_BIT(OMCI_ACT_GET_NEXT) | ACT_BIT(OMCI_ACT_SET_TABLE),
@@ -336,8 +336,9 @@ static int16_t alloc_table_slot(struct zte_pond_ctx *ctx)
 			return (int16_t)i;
 		}
 	}
-	zte_pond_log_event(ctx, "omci", "WARNING: table pool full (%u slots)",
-			   (unsigned int)ZTE_MAX_TABLE_SLOTS);
+	zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+				"WARNING: table pool full (%u slots)",
+				(unsigned int)ZTE_MAX_TABLE_SLOTS);
 	return -1;
 }
 
@@ -498,11 +499,11 @@ static struct zte_omci_me *mib_instantiate(struct zte_pond_ctx *ctx,
 	}
 	if (!e) {
 		if (ctx->mib_count >= ZTE_MAX_MIBS) {
-			zte_pond_log_event(ctx, "omci",
-					   "WARNING: MIB pool full (%u), failed ME %u.%u",
-					   (unsigned int)ZTE_MAX_MIBS,
-					   (unsigned int)spec->class_id,
-					   (unsigned int)entity_id);
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+						"WARNING: MIB pool full (%u), failed ME %u.%u",
+						(unsigned int)ZTE_MAX_MIBS,
+						(unsigned int)spec->class_id,
+						(unsigned int)entity_id);
 			return NULL;
 		}
 		e = &ctx->mibs[ctx->mib_count++];
@@ -793,8 +794,12 @@ static bool anig_read_and_encode_ddm(struct zte_pond_ctx *ctx,
 		temp_256 = (int16_t)get_be16(&a2[0]);
 		vcc_20mv = clamp_i16((long)((vcc_raw + 100U) / 200U));
 		bias_2ua = bias_raw;
-		tx_dbm = (tx_mw > 0.0001) ? (10.0 * log10(tx_mw)) : -40.0;
-		rx_dbm = (rx_mw > 0.0001) ? (10.0 * log10(rx_mw)) : -40.0;
+		tx_dbm = (tx_mw > 0.0001)
+			? (10.0 * log10(tx_mw) + ctx->cfg.ddm_tx_offset_db)
+			: -40.0;
+		rx_dbm = (rx_mw > 0.0001)
+			? (10.0 * log10(rx_mw) + ctx->cfg.ddm_rx_offset_db)
+			: -40.0;
 	}
 
 	rx_002dbm = clamp_i16(lround(rx_dbm * 500.0));
@@ -1287,7 +1292,8 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 		set_u8(esc, 9, st);
 		ctx->esc_auth_state = st;
 		mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-		zte_pond_log_event(ctx, "me332", "Step 2 OLT mutual auth mismatch (state=4)");
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "me332",
+					"Step 2 OLT mutual auth mismatch (state=4)");
 		return true;
 	}
 
@@ -1313,9 +1319,10 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 
 	mib_queue_avc(ctx, 332, 0, attr_bit(10), msk_name, 16U);
 	mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-	zte_pond_log_event(ctx, "me332", "Step2 mutual auth OK, MSK derived (%s)",
-			   matched_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256 ? "ITU-HMAC-SHA256" :
-			   (matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B"));
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "me332",
+				"Step2 mutual auth OK, MSK derived (%s)",
+				matched_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256 ? "ITU-HMAC-SHA256" :
+				(matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B"));
 
 	zte_secure_zero(msk, sizeof(msk));
 	zte_secure_zero(msk_name, sizeof(msk_name));
@@ -1937,7 +1944,9 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	case OMCI_ACT_MIB_RESET:
 		zte_omci_mib_reset(ctx);
 		mark_datapath_dirty(ctx);
-		zte_pond_log_event(ctx, "omci", "MIB Reset completed");
+		zte_pond_log_event(ctx, "omci",
+				   "MIB Reset completed (TCI=%#06x)",
+				   (unsigned int)tci);
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);
@@ -1958,7 +1967,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 
 	case OMCI_ACT_MIB_UPLOAD_NEXT: {
 		uint16_t seq;
-		uint8_t body[32];
+		uint8_t body[40];
+		size_t hdr;
 
 		if (payload_len < 2U) {
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
@@ -1968,14 +1978,22 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		}
 		seq = get_be16(payload);
 		memset(body, 0, sizeof(body));
+		/*
+		 * The extended form prefixes the attributes with their length;
+		 * the baseline form starts straight at the class.  Both start
+		 * with the same class/instance/mask triple after that.
+		 */
+		hdr = (dev_id == 0x0bU) ? 2U : 0U;
 		if (seq < ctx->upload_count) {
 			const struct zte_omci_upload_rec *r = &ctx->upload_recs[seq];
-			size_t blen = 6U + r->val_len;
+			size_t blen = hdr + 6U + r->val_len;
 
-			put_be16(&body[0], r->class_id);
-			put_be16(&body[2], r->entity_id);
-			put_be16(&body[4], r->mask);
-			memcpy(&body[6], r->vals, r->val_len);
+			if (hdr)
+				put_be16(&body[0], (uint16_t)r->val_len);
+			put_be16(&body[hdr + 0U], r->class_id);
+			put_be16(&body[hdr + 2U], r->entity_id);
+			put_be16(&body[hdr + 4U], r->mask);
+			memcpy(&body[hdr + 6U], r->vals, r->val_len);
 			ctx->last_tx = (struct zte_pond_last_tx){
 				true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
 			};
@@ -1984,10 +2002,11 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 						       dev_id == 0x0bU ? blen : 32U,
 						       tx, tx_cap);
 		} else {
-			/* Out-of-range seq: empty ME class 0x0000 terminator */
+			/* End of MIB: an empty extended content, zero padding for
+			 * the fixed-size baseline message. */
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id, body,
-						       dev_id == 0x0bU ? 6U : 32U,
+						       dev_id == 0x0bU ? 0U : 32U,
 						       tx, tx_cap);
 		}
 		return 0;
@@ -2197,11 +2216,15 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 				    (class_id == 65529 && idx == 4U)) {
 					ctx->auth_status = (int)v[0];
 					ctx->auth_status_dirty = true;
-					zte_pond_log_event(ctx, "auth",
-							   "OLT set auth status=%u (%s) via ME %u",
-							   (unsigned int)v[0],
-							   zte_auth_meaning_str((int)v[0]),
-							   (unsigned int)class_id);
+					zte_pond_log_event_prio(
+						ctx,
+						v[0] >= 2U ? LOG_WARNING :
+						(v[0] == 1U ? LOG_NOTICE : LOG_INFO),
+						"auth",
+						"OLT set auth status=%u (%s) via ME %u",
+						(unsigned int)v[0],
+						zte_auth_meaning_str((int)v[0]),
+						(unsigned int)class_id);
 				}
 			}
 		}
@@ -2366,8 +2389,21 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		};
 
 		if (dev_id == 0x0bU) {
-			put_be16(&body[3U + vlen], opt_mask);
-			put_be16(&body[5U + vlen], unexec_mask);
+			/*
+			 * Extended Get response layout is
+			 *   result(1) | attribute mask(2) | optional-attribute
+			 *   mask(2) | execution mask(2) | values
+			 * i.e. the two extra masks sit BEFORE the values. The
+			 * baseline format instead pins them to fixed trailing
+			 * offsets, which is why this branch had them appended
+			 * after the values: an OLT that parses the extended form
+			 * then reads our first four value bytes as the masks and
+			 * every attribute is shifted by four.
+			 */
+			if (vlen > 0U)
+				memmove(&body[7], &body[3], vlen);
+			put_be16(&body[3], opt_mask);
+			put_be16(&body[5], unexec_mask);
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id,
 						       body, 7U + vlen, tx, tx_cap);
