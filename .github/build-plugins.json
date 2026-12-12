@@ -145,11 +145,12 @@
       ]
     },
     "iptv": {
-      "desc": "ZTE IPTV (桥接 / 纯 fw4 OMCProxy / MSD Hub)",
+      "desc": "ZTE IPTV (桥接 / 纯 fw4 OMCProxy / MSD Hub) + 网络模式切换(netcfg)",
       "packages": [
         "luci-app-zte-iptv",
         "zte-iptv-omcproxy",
-        "zte-iptv-msd"
+        "zte-iptv-msd",
+        "luci-app-zte-netcfg"
       ]
     },
     "pon": {
