@@ -37,11 +37,10 @@ fi
 exit 0
 endef
 
-define Package/luci-app-zte-netcfg/install
-	$(INSTALL_DIR) $(1)/etc/config
-	$(INSTALL_CONF) ./root/etc/config/zte_netcfg $(1)/etc/config/zte_netcfg
-	$(INSTALL_BIN) ./root/usr/sbin/zte-netcfg-ctl $(1)/usr/sbin/zte-netcfg-ctl
-endef
+# NOTE: no custom Package/.../install here. luci.mk defines its own install
+# (root/ is copied with cp -pR, which preserves file modes), and any custom
+# definition placed before `include luci.mk` is silently overridden. Keep
+# zte-netcfg-ctl executable in the source tree so it lands 0755 in the image.
 
 include $(TOPDIR)/feeds/luci/luci.mk
 

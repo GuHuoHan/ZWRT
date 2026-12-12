@@ -324,15 +324,18 @@ static void hub_release_if_unused(struct channel_hub *h);
 /* ==================== RTP Depacketizer & Ring Buffer ==================== */
 
 static size_t strip_rtp_payload(const uint8_t *pkt, size_t len,
-				uint16_t *seq_out, bool *has_seq)
+				uint16_t *seq_out, bool *has_seq,
+				size_t *payload_len)
 {
 	*has_seq = false;
+	*payload_len = 0;
 	if (len == 0)
 		return 0;
 
-	/* Direct raw MPEG-TS over UDP */
-	if (pkt[0] == 0x47U && (len < 188U || len % 188U == 0 ||
-	    (len >= 189U && pkt[188] == 0x47U))) {
+	/* Direct raw MPEG-TS over UDP: only accept whole 188-byte packets
+	 * (or short fragments) so that a non-aligned tail cannot be pushed. */
+	if (pkt[0] == 0x47U && (len < 188U || len % 188U == 0)) {
+		*payload_len = len;
 		return 0;
 	}
 
@@ -358,10 +361,12 @@ static size_t strip_rtp_payload(const uint8_t *pkt, size_t len,
 		uint8_t pad_len = pkt[len - 1];
 		if (pad_len == 0 || hdr + pad_len >= len)
 			return len;
+		len -= pad_len; /* strip RTP padding from the payload */
 	}
 
 	*seq_out = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
 	*has_seq = true;
+	*payload_len = len - hdr;
 	return hdr;
 }
 
@@ -747,12 +752,11 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 			const uint8_t *pkt = bufs[i];
 			uint16_t seq = 0;
 			bool has_seq = false;
+			size_t pay_len = 0;
 
-			size_t hdr = strip_rtp_payload(pkt, plen, &seq, &has_seq);
-			if (hdr >= plen)
+			size_t hdr = strip_rtp_payload(pkt, plen, &seq, &has_seq, &pay_len);
+			if (pay_len == 0)
 				continue;
-
-			size_t pay_len = plen - hdr;
 
 			if (is_fcc) {
 				if (h->fcc_st == FCC_REQ_SENT)
@@ -1078,8 +1082,7 @@ static void rtsp_queue_cmd(struct http_client *c, const char *method,
 {
 	struct rtsp_proxy *r = c->rtsp;
 	r->cseq++;
-	r->tx_sent = 0;
-	r->tx_len = (size_t)snprintf(r->tx_buf, sizeof(r->tx_buf),
+	int tx_n = snprintf(r->tx_buf, sizeof(r->tx_buf),
 		"%s %s RTSP/1.0\r\n"
 		"CSeq: %d\r\n"
 		"User-Agent: %s\r\n"
@@ -1091,6 +1094,14 @@ static void rtsp_queue_cmd(struct http_client *c, const char *method,
 		r->session_id[0] ? r->session_id : "",
 		r->session_id[0] ? "\r\n" : "",
 		extra_hdrs ? extra_hdrs : "");
+	if (tx_n <= 0 || (size_t)tx_n >= sizeof(r->tx_buf)) {
+		/* Oversized command: drop the connection instead of reading
+		 * past the end of tx_buf. */
+		close_client(c);
+		return;
+	}
+	r->tx_sent = 0;
+	r->tx_len = (size_t)tx_n;
 
 	struct epoll_event ev = {
 		.events = EPOLLIN | EPOLLOUT,
@@ -1234,10 +1245,11 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 					const uint8_t *pkt = r->rx_buf + 4U;
 					uint16_t seq = 0;
 					bool has_seq = false;
-					size_t hdr = strip_rtp_payload(pkt, flen, &seq, &has_seq);
-					if (hdr < flen) {
+					size_t pay_len = 0;
+					size_t hdr = strip_rtp_payload(pkt, flen, &seq, &has_seq, &pay_len);
+					if (pay_len > 0) {
 						ring_write_bytes(r->ring, RTSP_RING_SIZE, r->ring_mask,
-								 &r->write_pos, pkt + hdr, flen - hdr);
+								 &r->write_pos, pkt + hdr, pay_len);
 						flush_client_stream(c);
 						if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
 							return;
@@ -2254,7 +2266,11 @@ int main(int argc, char **argv)
 	ctx.precache_bytes = (size_t)(precache_kb < 0 ? 0 : precache_kb) * 1024U;
 	if (ctx.precache_bytes > ctx.ring_bytes / 2U)
 		ctx.precache_bytes = ctx.ring_bytes / 2U;
-	ctx.rcvbuf_bytes = (rcvbuf_kb < 128 ? 128 : rcvbuf_kb) * 1024;
+	if (rcvbuf_kb < 128)
+		rcvbuf_kb = 128;
+	if (rcvbuf_kb > 65536)
+		rcvbuf_kb = 65536;
+	ctx.rcvbuf_bytes = (size_t)rcvbuf_kb * 1024U;
 
 	if (bind_cpu >= 0 && bind_cpu < 16) {
 		cpu_set_t set;

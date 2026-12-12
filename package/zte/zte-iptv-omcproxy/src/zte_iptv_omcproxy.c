@@ -1159,8 +1159,11 @@ static void setup_ipv6_mroute(struct omc_ctx *ctx)
 	}
 	(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 	{
-		/* RFC 3810 §6.2: MLD queries MUST have Hop Limit=1 and Hop-by-Hop Router Alert (MLD=0) */
-		static const uint8_t hbh_ra[8] = { 0, 0, 5, 2, 0, 0, 1, 0 };
+		/* RFC 3810 §6.2: MLD queries MUST have Hop Limit=1 and Hop-by-Hop
+		 * Router Alert.  Per RFC 3542 the first byte of the IPV6_HOPOPTS
+		 * buffer is the HBH Next Header field; the header following the
+		 * HBH extension is ICMPv6 (58). */
+		static const uint8_t hbh_ra[8] = { 0x3a, 0, 5, 2, 0, 0, 1, 0 };
 		int hops = 1, loop = 0;
 		(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
 		(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));

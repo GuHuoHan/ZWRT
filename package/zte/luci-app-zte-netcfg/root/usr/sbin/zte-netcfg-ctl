@@ -852,7 +852,8 @@ apply_netcfg() {
 			uci set "network.${NET_PREFIX}_wan.device=${upstream}"
 			uci set network.${NET_PREFIX}_wan.ipv6='0'
 			uci set "network.${NET_PREFIX}_wan.metric=${metric}"
-			[ "${defaultroute}" = "1" ] && uci set network.${NET_PREFIX}_wan.defaultroute='1'
+			# netifd 对 defaultroute 的默认值是 1，必须显式写 0 才能真正关闭
+			uci set "network.${NET_PREFIX}_wan.defaultroute=$([ "${defaultroute}" = "1" ] && echo 1 || echo 0)"
 			if [ -n "${macaddr}" ]; then
 				uci set "network.${NET_PREFIX}_wan.macaddr=${macaddr}"
 			fi
@@ -1006,7 +1007,13 @@ apply_netcfg() {
 	esac
 
 	# --- reconcile br-lan ports ---
-	if [ "${mode}" != "onu_dial" ]; then
+	if [ "${mode}" = "onu_dial" ]; then
+		# 光猫拨号模式不占用任何 LAN 口：此前其他模式抽走的端口必须
+		# 归还 br-lan，否则这些物理口会成为孤儿端口（既不在 br-lan
+		# 也不在任何网桥，永久失联）。restore_br_lan_ports 在
+		# _pulled_ports 为空时是空操作，幂等安全。
+		restore_br_lan_ports
+	else
 		set_bridge_ports "${br_sec}" "${remain_ports}" "${merged_specs}"
 		uci -q delete ${NETCFG_UCI}.main._pulled_ports 2>/dev/null || true
 		uci -q delete ${NETCFG_UCI}.main._pulled_port_specs 2>/dev/null || true

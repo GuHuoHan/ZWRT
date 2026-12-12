@@ -521,9 +521,15 @@ return view.extend({
 		]).then(function(res) {
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
-			if (uci.sections('zte_omcproxy') && !uci.get('zte_omcproxy', 'main'))
+			/* Seed unconditionally: if the config file failed to load
+			 * (missing file / rpcd error), uci.sections() returns [] and
+			 * a conditional seed would skip uci.add — the subsequent
+			 * form save against a non-existent section then fails with
+			 * "Entry not found" and breaks apply. uci.add only stages
+			 * a local change and is idempotent, so this is safe. */
+			if (!uci.get('zte_omcproxy', 'main'))
 				uci.add('zte_omcproxy', 'omcproxy', 'main');
-			if (uci.sections('zte_msd') && !uci.get('zte_msd', 'main'))
+			if (!uci.get('zte_msd', 'main'))
 				uci.add('zte_msd', 'msd', 'main');
 			self.l2brData = res[4] || null;
 			return res[3] || {};
