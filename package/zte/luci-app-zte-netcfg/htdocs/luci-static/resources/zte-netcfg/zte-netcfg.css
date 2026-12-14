@@ -1,0 +1,262 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* ZTE Network Settings — reuses the zte-pon design system (zpon-*) so the
+ * page looks native next to PON Access and IPTV, plus a few netcfg-only
+ * additions. */
+
+.znet-root {
+	--zpon-bg: #f8fafc;
+	--zpon-surface: #ffffff;
+	--zpon-surface-alt: #f1f5f9;
+	--zpon-border: rgba(15, 23, 42, 0.10);
+	--zpon-border-strong: rgba(15, 23, 42, 0.18);
+	--zpon-text: #0f172a;
+	--zpon-text-muted: #64748b;
+	--zpon-accent: #2563eb;
+	--zpon-accent-soft: rgba(37, 99, 235, 0.10);
+	--zpon-ok: #059669;
+	--zpon-ok-soft: rgba(5, 150, 105, 0.12);
+	--zpon-warn: #d97706;
+	--zpon-warn-soft: rgba(217, 119, 6, 0.14);
+	--zpon-err: #dc2626;
+	--zpon-err-soft: rgba(220, 38, 38, 0.12);
+	--zpon-info: #0284c7;
+	--zpon-info-soft: rgba(2, 132, 199, 0.12);
+	--zpon-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 14px rgba(15, 23, 42, 0.04);
+	--zpon-radius: 12px;
+	--zpon-radius-sm: 8px;
+	--zpon-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	color: var(--zpon-text);
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+	.znet-root {
+		--zpon-bg: #0b1120;
+		--zpon-surface: #111827;
+		--zpon-surface-alt: #1e293b;
+		--zpon-border: rgba(148, 163, 184, 0.16);
+		--zpon-border-strong: rgba(148, 163, 184, 0.28);
+		--zpon-text: #f1f5f9;
+		--zpon-text-muted: #94a3b8;
+		--zpon-accent: #60a5fa;
+		--zpon-accent-soft: rgba(96, 165, 250, 0.16);
+		--zpon-ok: #34d399;
+		--zpon-ok-soft: rgba(52, 211, 153, 0.16);
+		--zpon-warn: #fbbf24;
+		--zpon-warn-soft: rgba(251, 191, 36, 0.16);
+		--zpon-err: #f87171;
+		--zpon-err-soft: rgba(248, 113, 113, 0.16);
+		--zpon-info: #38bdf8;
+		--zpon-info-soft: rgba(56, 189, 248, 0.16);
+		--zpon-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+	}
+}
+
+[data-darkmode="true"] .znet-root,
+body.dark .znet-root,
+.dark-mode .znet-root {
+	--zpon-bg: #0b1120;
+	--zpon-surface: #111827;
+	--zpon-surface-alt: #1e293b;
+	--zpon-border: rgba(148, 163, 184, 0.16);
+	--zpon-border-strong: rgba(148, 163, 184, 0.28);
+	--zpon-text: #f1f5f9;
+	--zpon-text-muted: #94a3b8;
+	--zpon-accent: #60a5fa;
+	--zpon-accent-soft: rgba(96, 165, 250, 0.16);
+	--zpon-ok: #34d399;
+	--zpon-ok-soft: rgba(52, 211, 153, 0.16);
+	--zpon-warn: #fbbf24;
+	--zpon-warn-soft: rgba(251, 191, 36, 0.16);
+	--zpon-err: #f87171;
+	--zpon-err-soft: rgba(248, 113, 113, 0.16);
+	--zpon-info: #38bdf8;
+	--zpon-info-soft: rgba(56, 189, 248, 0.16);
+	--zpon-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.znet-card {
+	background: var(--zpon-surface);
+	border: 1px solid var(--zpon-border);
+	border-radius: var(--zpon-radius);
+	box-shadow: var(--zpon-shadow);
+	padding: 18px 20px;
+}
+
+.znet-card-title {
+	margin: 0;
+	font-size: 16px;
+	font-weight: 650;
+	color: var(--zpon-text);
+}
+
+.znet-card-sub {
+	margin: 6px 0 0;
+	font-size: 13px;
+	line-height: 1.55;
+	color: var(--zpon-text-muted);
+}
+
+.znet-header {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	flex-wrap: wrap;
+	margin-bottom: 14px;
+}
+
+.znet-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.znet-btn {
+	appearance: none;
+	border: 1px solid var(--zpon-border-strong);
+	background: var(--zpon-surface-alt);
+	color: var(--zpon-text);
+	border-radius: var(--zpon-radius-sm);
+	padding: 7px 14px;
+	font-size: 13px;
+	font-weight: 550;
+	cursor: pointer;
+	transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.znet-btn:hover:not(:disabled) {
+	background: var(--zpon-accent-soft);
+	border-color: var(--zpon-accent);
+}
+
+.znet-btn:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+.znet-btn-primary {
+	background: var(--zpon-accent);
+	border-color: var(--zpon-accent);
+	color: #ffffff;
+}
+
+.znet-btn-primary:hover:not(:disabled) {
+	background: var(--zpon-accent);
+	filter: brightness(1.08);
+}
+
+.znet-btn-danger {
+	background: var(--zpon-err-soft);
+	border-color: var(--zpon-err);
+	color: var(--zpon-err);
+}
+
+.znet-hero-stats {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+	gap: 10px;
+	margin-bottom: 14px;
+}
+
+.znet-stat-tile {
+	background: var(--zpon-surface-alt);
+	border: 1px solid var(--zpon-border);
+	border-radius: var(--zpon-radius-sm);
+	padding: 10px 12px;
+}
+
+.znet-stat-label {
+	font-size: 11px;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--zpon-text-muted);
+	margin-bottom: 4px;
+}
+
+.znet-stat-val {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--zpon-text);
+	word-break: break-all;
+}
+
+.znet-pill {
+	display: inline-block;
+	padding: 2px 9px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.6;
+}
+
+.znet-pill-ok { background: var(--zpon-ok-soft); color: var(--zpon-ok); }
+.znet-pill-warn { background: var(--zpon-warn-soft); color: var(--zpon-warn); }
+.znet-pill-err { background: var(--zpon-err-soft); color: var(--zpon-err); }
+.znet-pill-info { background: var(--zpon-info-soft); color: var(--zpon-info); }
+.znet-pill-muted { background: var(--zpon-surface-alt); color: var(--zpon-text-muted); }
+
+.znet-mode-list {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	gap: 10px;
+	margin-bottom: 4px;
+}
+
+.znet-mode-card {
+	border: 1px solid var(--zpon-border);
+	border-radius: var(--zpon-radius-sm);
+	background: var(--zpon-surface-alt);
+	padding: 12px 14px;
+}
+
+.znet-mode-name {
+	font-size: 14px;
+	font-weight: 620;
+	margin-bottom: 4px;
+}
+
+.znet-mode-desc {
+	font-size: 12px;
+	line-height: 1.5;
+	color: var(--zpon-text-muted);
+}
+
+.znet-hint {
+	font-size: 12px;
+	line-height: 1.6;
+	color: var(--zpon-text-muted);
+	margin-top: 10px;
+}
+
+.znet-hint code,
+.znet-mono {
+	font-family: var(--zpon-mono);
+	font-size: 12px;
+	background: var(--zpon-surface-alt);
+	border-radius: 4px;
+	padding: 1px 5px;
+}
+
+.znet-kv {
+	display: grid;
+	grid-template-columns: minmax(120px, max-content) 1fr;
+	gap: 4px 14px;
+	font-size: 13px;
+}
+
+.znet-kv dt {
+	color: var(--zpon-text-muted);
+}
+
+.znet-kv dd {
+	margin: 0;
+	font-family: var(--zpon-mono);
+	font-size: 12px;
+	word-break: break-all;
+}

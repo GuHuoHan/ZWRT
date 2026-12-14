@@ -1,0 +1,58 @@
+{
+	"luci-app-zte-netcfg": {
+		"description": "Grant UCI and controller access for ZTE Network Settings (broadband dial-up, router bridge, switch DHCP)",
+		"read": {
+			"uci": [
+				"zte_netcfg",
+				"network"
+			],
+			"ubus": {
+				"file": [
+					"exec",
+					"list",
+					"read",
+					"stat"
+				],
+				"network.interface": [
+					"dump"
+				],
+				"network.device": [
+					"status"
+				]
+			},
+			"file": {
+				"/usr/sbin/zte-netcfg-ctl": [
+					"exec"
+				],
+				"/usr/sbin/zte-netcfg-ctl status": [
+					"exec"
+				],
+				"/sys/class/net": [
+					"list",
+					"read"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"zte_netcfg"
+			],
+			"ubus": {
+				"file": [
+					"exec"
+				]
+			},
+			"file": {
+				"/usr/sbin/zte-netcfg-ctl": [
+					"exec"
+				],
+				"/usr/sbin/zte-netcfg-ctl apply": [
+					"exec"
+				],
+				"/usr/sbin/zte-netcfg-ctl disable": [
+					"exec"
+				]
+			}
+		}
+	}
+}

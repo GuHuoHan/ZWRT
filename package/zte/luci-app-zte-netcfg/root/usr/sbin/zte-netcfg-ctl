@@ -1,0 +1,964 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE Network Settings backend (luci-app-zte-netcfg)
+#
+# Owns the plain-INTERNET service of the ONU, in three mutually exclusive
+# modes:
+#
+#   onu_dial     - broadband dial-up: this device terminates the WAN session
+#                  itself (DHCP / IPoE, PPPoE or static IPv4) and NATs for
+#                  the br-lan clients.
+#   router_dial  - router bridge: the INTERNET service VLAN is handed to one
+#                  or more physical LAN ports as pure layer-2; the downstream
+#                  router owns the PPPoE session and the DHCP server.
+#   switch_dhcp  - switch: the selected LAN ports become an independent
+#                  layer-2 segment carrying the INTERNET VLAN, and this
+#                  device acts as the DHCP server for that segment
+#                  (dynamic pool or static MAC-to-IP bindings).
+#
+# IMPORTANT ARCHITECTURAL NOTE
+# -----------------------------
+# This script edits br-lan ports, which is exactly what zte-iptv-ctl does for
+# the IPTV channel. Two independent writers of the same bridge is what broke
+# the original PON features before, so:
+#
+#   * The br-lan port pool helpers below are copied verbatim from
+#     zte-iptv-ctl so both scripts agree on port discovery and on the
+#     "<port>:<cpu-port>" spec strings DSA needs (lan1:2 etc.).
+#   * The pulled-port ledger of this feature lives in its own namespace
+#     (zte_netcfg.main._pulled_ports) instead of sharing zte_iptv's, so that
+#     disabling one feature never restores ports owned by the other.
+#   * The two scripts share the SAME lock directory, so they can never
+#     rewrite br-lan concurrently.
+#
+# Port ownership is mutually exclusive without any extra bookkeeping: a port
+# that IPTV pulled is no longer a member of br-lan, so neither script offers
+# it to the other.
+
+set -eu
+
+# Shared with zte-iptv-ctl on purpose: both scripts mutate br-lan.
+LOCK_DIR="/var/lock/zte-iptv.lock"
+STATE_DIR="/var/run/zte-netcfg"
+LOCK_HELD=0
+
+NETCFG_UCI="zte_netcfg"
+# Config directory; overridable so the behaviour can be exercised in tests.
+NETCFG_CONF_DIR="${ZTE_NETCFG_CONF_DIR:-/etc/config}"
+NET_PREFIX="zte_netcfg"
+
+json_escape() {
+	printf '%s' "${1:-}" | awk '
+		BEGIN { ORS = "" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "")
+			gsub(/\t/, "\\t")
+			if (NR > 1)
+				printf "\\n"
+			printf "%s", $0
+		}
+	'
+}
+
+fail_json() {
+	local msg="$*"
+	logger -t zte-netcfg -p daemon.err "${msg}" 2>/dev/null || true
+	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "${msg}")"
+	exit 1
+}
+
+acquire_lock() {
+	local tries=20 old_pid=""
+	mkdir -p "${LOCK_DIR%/*}"
+	while [ "${tries}" -gt 0 ]; do
+		if mkdir "${LOCK_DIR}" 2>/dev/null; then
+			printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+			LOCK_HELD=1
+			return 0
+		fi
+		if [ -r "${LOCK_DIR}/pid" ]; then
+			old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+			case "${old_pid}" in
+				''|*[!0-9]*)
+					rm -rf "${LOCK_DIR}" 2>/dev/null || true
+					continue
+					;;
+				*)
+					if ! kill -0 "${old_pid}" 2>/dev/null; then
+						rm -rf "${LOCK_DIR}" 2>/dev/null || true
+						continue
+					fi
+					;;
+			esac
+		fi
+		tries=$((tries - 1))
+		sleep 1
+	done
+	fail_json "另一个网络配置任务正在执行，请稍后重试"
+}
+
+release_lock() {
+	if [ "${LOCK_HELD}" -eq 1 ]; then
+		rm -rf "${LOCK_DIR}" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+trap release_lock EXIT INT TERM
+
+# ---------------------------------------------------------------------------
+# Helpers copied verbatim from zte-iptv-ctl (must stay in sync with it)
+# ---------------------------------------------------------------------------
+
+add_unique_word() {
+	local list="$1" word="$2"
+	[ -n "${word}" ] || { printf '%s' "${list}"; return 0; }
+	case " ${list} " in
+		*" ${word} "*) printf '%s' "${list}" ;;
+		*) printf '%s' "${list:+${list} }${word}" ;;
+	esac
+}
+
+count_words() {
+	local cnt=0 w
+	for w in ${1:-}; do
+		cnt=$((cnt + 1))
+	done
+	printf '%d' "${cnt}"
+}
+
+order_lan_ports() {
+	local raw="${1:-}" out="" idx p
+	for idx in 1 2 3 4 5 6 7 8; do
+		case " ${raw} " in
+			*" lan${idx} "*) out="$(add_unique_word "${out}" "lan${idx}")" ;;
+		esac
+	done
+	for p in ${raw}; do
+		out="$(add_unique_word "${out}" "${p}")"
+	done
+	printf '%s' "${out}"
+}
+
+is_candidate_lan_port() {
+	local p="${1:-}"
+	[ -n "${p}" ] || return 1
+	case "${p}" in
+		lo|br-*|pon|pon.*|*.*|wlan*|phy*|ap*|ra*|rai*|usb*|wwan*|tun*|tap*|wg*|veth*|sit*|gre*|ip6*|xfrm*|ifb*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+detect_dsa_reserved_vids() {
+	local d
+	if [ -n "${ZTE_IPTV_RESERVED_VIDS:-}" ]; then
+		printf '%s' "${ZTE_IPTV_RESERVED_VIDS}"
+		return 0
+	fi
+	for d in /sys/bus/mdio_bus/drivers/rtl8372n/*:*; do
+		if [ -e "${d}" ]; then
+			printf '59 60 61 62'
+			return 0
+		fi
+	done
+	if [ -d /proc/device-tree ] && \
+	   grep -qs 'zte,zx279133-rtl8372n' /proc/device-tree/*/compatible /proc/device-tree/*/*/compatible /proc/device-tree/*/*/*/compatible 2>/dev/null; then
+		printf '59 60 61 62'
+		return 0
+	fi
+	return 0
+}
+
+find_br_lan_section() {
+	local target_br sec
+	target_br="$(uci -q get network.lan.device 2>/dev/null || true)"
+	[ -n "${target_br}" ] || target_br="br-lan"
+
+	sec="$(uci -q show network 2>/dev/null | awk -F'[.=]' -v target="${target_br}" '
+		$3 == "device" && NF == 3 { cur = $2 }
+		$3 == "name" {
+			val = $0
+			sub(/^[^=]*=/, "", val)
+			gsub(/^'\''|'\''$/, "", val)
+			gsub(/^"|"$/, "", val)
+			if (cur != "" && val == target) {
+				print cur
+				exit
+			}
+		}
+	')"
+	if [ -n "${sec}" ]; then
+		printf '%s' "${sec}"
+		return 0
+	fi
+	return 1
+}
+
+get_section_ports_raw() {
+	local sec="${1:-}" raw=""
+	[ -n "${sec}" ] || return 0
+	raw="$(uci -q get "network.${sec}.ports" 2>/dev/null || true)"
+	if [ -z "${raw}" ]; then
+		raw="$(uci -q get "network.${sec}.ifname" 2>/dev/null || true)"
+	fi
+	printf '%s' "${raw}"
+}
+
+get_section_ports() {
+	local sec="${1:-}" raw="" tok out=""
+	raw="$(get_section_ports_raw "${sec}")"
+	for tok in ${raw}; do
+		out="$(add_unique_word "${out}" "${tok%%:*}")"
+	done
+	printf '%s' "${out}"
+}
+
+merge_port_specs() {
+	local cur_raw="$1" saved_specs="$2" out="" tok base existing
+	for tok in ${cur_raw} ${saved_specs}; do
+		base="${tok%%:*}"
+		is_candidate_lan_port "${base}" || continue
+		existing=""
+		for e in ${out}; do
+			if [ "${e%%:*}" = "${base}" ]; then
+				existing="${e}"
+				break
+			fi
+		done
+		if [ -z "${existing}" ]; then
+			out="$(add_unique_word "${out}" "${tok}")"
+		fi
+	done
+	printf '%s' "${out}"
+}
+
+# Rewrite the port list of a bridge section while preserving the DSA
+# "<port>:<cpu-port>" spec of every port. The third argument is the spec
+# pool; without it every port would degrade to a bare "lanX" and the DSA
+# switch would lose its CPU port mapping.
+set_bridge_ports() {
+	local sec="$1" ports_list="$2" spec_pool="${3:-}" cur_raw tok base matched new_list=""
+	cur_raw="$(get_section_ports_raw "${sec}")"
+
+	for base in ${ports_list}; do
+		matched=""
+		for tok in ${cur_raw} ${spec_pool}; do
+			if [ "${tok%%:*}" = "${base}" ]; then
+				matched="${tok}"
+				break
+			fi
+		done
+		[ -n "${matched}" ] || matched="${base}"
+		new_list="$(add_unique_word "${new_list}" "${matched}")"
+	done
+
+	uci -q delete "network.${sec}.ports" 2>/dev/null || true
+	uci -q delete "network.${sec}.ifname" 2>/dev/null || true
+	for tok in ${new_list}; do
+		uci -q add_list "network.${sec}.ports=${tok}"
+	done
+}
+
+find_pon_netdev() {
+	local p dev=""
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "${p}" ] || continue
+		dev="${p##*/}"
+		[ -n "${dev}" ] && { printf '%s' "${dev}"; return 0; }
+	done
+	dev="$(uci -q get pon.main.device 2>/dev/null || true)"
+	if [ -n "${dev}" ] && [ -d "/sys/class/net/${dev}" ]; then
+		printf '%s' "${dev}"
+		return 0
+	fi
+	if [ -d /sys/class/net/pon ]; then
+		printf 'pon'
+		return 0
+	fi
+	return 1
+}
+
+discover_wan_candidates() {
+	local list="" pon_dev="" wan_u="" p
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	[ -n "${pon_dev}" ] && list="$(add_unique_word "${list}" "${pon_dev}")"
+
+	wan_u="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	if [ -n "${wan_u}" ]; then
+		wan_u="${wan_u%%.*}"
+		case "${wan_u}" in
+			br-*|@*|"") ;;
+			*) list="$(add_unique_word "${list}" "${wan_u}")" ;;
+		esac
+	fi
+
+	for p in pon wan eth0 eth1; do
+		[ -d "/sys/class/net/${p}" ] && list="$(add_unique_word "${list}" "${p}")"
+	done
+	printf '%s' "${list}"
+}
+
+resolve_upstream_dev() {
+	local cfg_dev pon_dev wan_u
+	cfg_dev="$(uci -q get ${NETCFG_UCI}.main.wan_dev 2>/dev/null || true)"
+	if [ -n "${cfg_dev}" ] && [ "${cfg_dev}" != "auto" ]; then
+		cfg_dev="${cfg_dev%%.*}"
+		printf '%s' "${cfg_dev}"
+		return 0
+	fi
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "${pon_dev}" ]; then
+		printf '%s' "${pon_dev}"
+		return 0
+	fi
+	wan_u="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	if [ -n "${wan_u}" ]; then
+		wan_u="${wan_u%%.*}"
+		case "${wan_u}" in
+			br-*|@*|"") ;;
+			*) printf '%s' "${wan_u}"; return 0 ;;
+		esac
+	fi
+	printf 'pon'
+}
+
+configure_8021q_pcp() {
+	local sec="$1" prio="${2:-}" idx
+	case "${prio}" in
+		0|1|2|3|4|5|6|7)
+			for idx in 0 1 2 3 4 5 6 7; do
+				uci -q add_list "network.${sec}.egress_qos_mapping=${idx}:${prio}"
+			done
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# Netcfg specific helpers
+# ---------------------------------------------------------------------------
+
+# Ports this feature has pulled out of br-lan.
+get_netcfg_pulled_ports() {
+	local out="" raw tok
+	raw="$(uci -q get ${NETCFG_UCI}.main._pulled_ports 2>/dev/null || true)"
+	for tok in ${raw}; do
+		tok="${tok%%:*}"
+		if is_candidate_lan_port "${tok}"; then
+			out="$(add_unique_word "${out}" "${tok}")"
+		fi
+	done
+	order_lan_ports "${out}"
+}
+
+# Physical LAN ports that are still owned by br-lan. Ports pulled by IPTV are
+# intentionally absent: they are no longer members of br-lan, so offering them
+# here would let both features drive the same physical socket.
+get_br_lan_port_pool() {
+	local br_sec="${1:-}" cur_ports pulled out="" tok base
+	cur_ports="$(get_section_ports "${br_sec}")"
+	# Ports this feature already pulled are still ours: they must remain
+	# selectable so that re-applying the same configuration is idempotent and
+	# so that switching to a different port releases the previous one.
+	pulled="$(get_netcfg_pulled_ports)"
+	for tok in ${cur_ports} ${pulled}; do
+		base="${tok%%:*}"
+		if is_candidate_lan_port "${base}"; then
+			out="$(add_unique_word "${out}" "${base}")"
+		fi
+	done
+	order_lan_ports "${out}"
+}
+
+delete_netcfg_sections() {
+	local pkg="$1" secs sec
+	[ -f "${NETCFG_CONF_DIR}/${pkg}" ] || return 0
+	secs="$(uci -q show "${pkg}" 2>/dev/null | awk -F'[.=]' -v pre="${NET_PREFIX}" '$2 ~ "^" pre && NF == 3 { print $2 }' || true)"
+	for sec in ${secs}; do
+		uci -q delete "${pkg}.${sec}" 2>/dev/null || true
+	done
+}
+
+reload_system_services() {
+	local boot_mode="${1:-0}"
+	if [ "${boot_mode}" = "1" ]; then
+		ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
+	else
+		/etc/init.d/network reload >/dev/null 2>&1 || ubus call network reload >/dev/null 2>&1 || true
+	fi
+	[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 || true
+	[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+}
+
+# Bring back every port this feature took away from br-lan.
+restore_br_lan_ports() {
+	local br_sec full_pool pulled remain specs saved_specs tok
+	br_sec="$(find_br_lan_section || true)"
+	[ -n "${br_sec}" ] || return 0
+
+	pulled="$(get_netcfg_pulled_ports)"
+	[ -n "${pulled}" ] || return 0
+
+	full_pool="$(get_br_lan_port_pool "${br_sec}")"
+	[ -n "${full_pool}" ] || return 0
+
+	saved_specs="$(uci -q get ${NETCFG_UCI}.main._pulled_port_specs 2>/dev/null || true)"
+	specs="$(merge_port_specs "$(get_section_ports_raw "${br_sec}")" "${saved_specs}")"
+
+	remain="$(get_full_pool_with_pulled "${br_sec}")"
+	set_bridge_ports "${br_sec}" "${remain}" "${specs}"
+
+	uci -q delete ${NETCFG_UCI}.main._pulled_ports 2>/dev/null || true
+	uci -q delete ${NETCFG_UCI}.main._pulled_port_specs 2>/dev/null || true
+	uci -q commit ${NETCFG_UCI} 2>/dev/null || true
+}
+
+# Full physical pool: whatever br-lan currently holds plus whatever this
+# feature has taken away. Used when restoring so that no port is lost.
+get_full_pool_with_pulled() {
+	local br_sec="${1:-}" cur pulled out="" tok base
+	cur="$(get_section_ports "${br_sec}")"
+	pulled="$(get_netcfg_pulled_ports)"
+	for tok in ${cur} ${pulled}; do
+		base="${tok%%:*}"
+		if is_candidate_lan_port "${base}"; then
+			out="$(add_unique_word "${out}" "${base}")"
+		fi
+	done
+	order_lan_ports "${out}"
+}
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
+
+read_kv_val() {
+	local file="$1" key="$2" line
+	[ -f "${file}" ] || return 0
+	line="$(grep -m1 "^${key}=" "${file}" 2>/dev/null || true)"
+	printf '%s' "${line#*=}"
+}
+
+emit_status_json() {
+	local mode enabled active="false" up="false" proto device="" ipaddr="" gateway="" dns=""
+	local br_sec br_lan_ports="" pulled_ports="" pool="" bridge_members="" bridge_present="false"
+	local dhcp_type="" dhcp_start="" dhcp_limit="" switch_ip="" vlan_id="" wan_dev="" wan_cands=""
+	local st_ip="" st_mask="" st_gw="" ubus_wan="" tmp_ubus="" p first
+	local static_leases=0 lease
+
+	mode="$(uci -q get ${NETCFG_UCI}.main.mode 2>/dev/null || echo onu_dial)"
+	enabled="$(uci -q get ${NETCFG_UCI}.main.enabled 2>/dev/null || echo 0)"
+	proto="$(uci -q get ${NETCFG_UCI}.main.proto 2>/dev/null || echo dhcp)"
+	vlan_id="$(uci -q get ${NETCFG_UCI}.main.vlan_id 2>/dev/null || true)"
+	dhcp_type="$(uci -q get ${NETCFG_UCI}.main.dhcp_type 2>/dev/null || echo dynamic)"
+	dhcp_start="$(uci -q get ${NETCFG_UCI}.main.dhcp_start 2>/dev/null || echo 100)"
+	dhcp_limit="$(uci -q get ${NETCFG_UCI}.main.dhcp_limit 2>/dev/null || echo 100)"
+	switch_ip="$(uci -q get ${NETCFG_UCI}.main.switch_ipaddr 2>/dev/null || echo 192.168.88.1)"
+
+	br_sec="$(find_br_lan_section || true)"
+	br_lan_ports="$(get_section_ports "${br_sec}")"
+	pulled_ports="$(get_netcfg_pulled_ports)"
+	pool="$(get_br_lan_port_pool "${br_sec}")"
+	wan_dev="$(resolve_upstream_dev)"
+	wan_cands="$(discover_wan_candidates)"
+
+	if uci -q get network.${NET_PREFIX}_wan >/dev/null 2>&1 || \
+	   uci -q get network.${NET_PREFIX}_br >/dev/null 2>&1 || \
+	   uci -q get network.${NET_PREFIX}_lan >/dev/null 2>&1; then
+		active="true"
+	fi
+
+	case "${mode}" in
+		onu_dial)
+			if [ -n "${vlan_id}" ]; then
+				device="${wan_dev}.${vlan_id}"
+			else
+				device="${wan_dev}"
+			fi
+			;;
+		router_dial|switch_dhcp)
+			device="${wan_dev}"
+			;;
+	esac
+
+	if [ -d /sys/class/net/br-netcfg ]; then
+		bridge_present="true"
+		if [ "$(cat /sys/class/net/br-netcfg/operstate 2>/dev/null || true)" = "up" ] || \
+		   [ "$(cat /sys/class/net/br-netcfg/carrier 2>/dev/null || echo 0)" = "1" ]; then
+			up="true"
+		fi
+		if [ -d /sys/class/net/br-netcfg/brif ]; then
+			for p in /sys/class/net/br-netcfg/brif/*; do
+				[ -e "${p}" ] || continue
+				bridge_members="$(add_unique_word "${bridge_members}" "${p##*/}")"
+			done
+		fi
+	fi
+	if [ -z "${bridge_members}" ]; then
+		bridge_members="$(uci -q get network.${NET_PREFIX}_br.ports 2>/dev/null || true)"
+	fi
+
+	if [ "${mode}" = "onu_dial" ] && [ "${active}" = "true" ]; then
+		ubus_wan="$(ubus -S call network.interface.${NET_PREFIX}_wan status 2>/dev/null || true)"
+		if [ -n "${ubus_wan}" ] && [ -r /usr/share/libubox/jshn.sh ]; then
+			tmp_ubus="/tmp/.zte-netcfg-ubus.$$"
+			(
+				. /usr/share/libubox/jshn.sh
+				json_load "${ubus_wan}" 2>/dev/null || exit 0
+				json_get_var u_up up
+				json_get_var u_dev l3_device
+				json_get_var u_dev2 device
+				printf 'u_up=%s\nu_dev=%s\n' "${u_up:-0}" "${u_dev:-${u_dev2:-}}"
+				if json_is_a ipv4-address array && json_select ipv4-address && json_select 1 2>/dev/null; then
+					json_get_var u_addr address
+					json_get_var u_mask mask
+					printf 'u_addr=%s\nu_mask=%s\n' "${u_addr:-}" "${u_mask:-}"
+					json_select ..
+					json_select ..
+				fi
+			) > "${tmp_ubus}" 2>/dev/null || true
+			if [ -f "${tmp_ubus}" ]; then
+				up="$([ "$(read_kv_val "${tmp_ubus}" u_up)" = "1" ] && echo true || echo false)"
+				device="$(read_kv_val "${tmp_ubus}" u_dev)"
+				st_ip="$(read_kv_val "${tmp_ubus}" u_addr)"
+				st_mask="$(read_kv_val "${tmp_ubus}" u_mask)"
+				rm -f "${tmp_ubus}"
+			fi
+		fi
+		ipaddr="${st_ip}"
+		gateway="$(ip -4 route show default 2>/dev/null | awk '$1=="default" && $2=="via"{print $3; exit}' || true)"
+		dns="$(cat /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null | awk '/^nameserver/{print $2}' | tr '\n' ',' | sed 's/,$//' || true)"
+	elif [ "${mode}" = "switch_dhcp" ] && [ "${active}" = "true" ]; then
+		ipaddr="${switch_ip}"
+		up="${bridge_present}"
+	elif [ "${mode}" = "router_dial" ] && [ "${active}" = "true" ]; then
+		up="${bridge_present}"
+	fi
+
+	raw_leases="$(uci -q get ${NETCFG_UCI}.main.static_leases 2>/dev/null || true)"
+	for lease in ${raw_leases}; do
+		static_leases=$((static_leases + 1))
+	done
+
+	printf '{"ok":true'
+	printf ',"mode":"%s"' "$(json_escape "${mode}")"
+	printf ',"enabled":%s' "$([ "${enabled}" = "1" ] && echo true || echo false)"
+	printf ',"active":%s' "${active}"
+	printf ',"up":%s' "${up}"
+	printf ',"proto":"%s"' "$(json_escape "${proto}")"
+	printf ',"device":"%s"' "$(json_escape "${device}")"
+	printf ',"ipaddr":"%s"' "$(json_escape "${ipaddr}")"
+	printf ',"gateway":"%s"' "$(json_escape "${gateway}")"
+	printf ',"dns":"%s"' "$(json_escape "${dns}")"
+	printf ',"vlan_id":"%s"' "$(json_escape "${vlan_id}")"
+	printf ',"br_lan_ports":"%s"' "$(json_escape "${br_lan_ports}")"
+	printf ',"pulled_ports":"%s"' "$(json_escape "${pulled_ports}")"
+	printf ',"lan_port_pool":"%s"' "$(json_escape "${pool}")"
+	printf ',"bridge_members":"%s"' "$(json_escape "${bridge_members}")"
+	printf ',"bridge_present":%s' "${bridge_present}"
+	printf ',"dhcp_type":"%s"' "$(json_escape "${dhcp_type}")"
+	printf ',"dhcp_start":"%s"' "$(json_escape "${dhcp_start}")"
+	printf ',"dhcp_limit":"%s"' "$(json_escape "${dhcp_limit}")"
+	printf ',"static_leases":%d' "${static_leases}"
+	printf ',"wan_candidates":"%s"' "$(json_escape "${wan_cands}")"
+	printf ',"wan_dev":"%s"' "$(json_escape "${wan_dev}")"
+	printf '}\n'
+}
+
+
+# ---------------------------------------------------------------------------
+# Apply
+# ---------------------------------------------------------------------------
+
+apply_netcfg() {
+	local mode enabled br_sec pool cur_br_raw saved_specs merged_specs
+	local sel_ports="" remain_ports="" tok rem_cnt raw_sel=""
+	local wan_dev vlan_id vlan_prio reserved_vids rvid
+	local proto username password ipaddr netmask gateway dns peerdns defaultroute metric mtu macaddr
+	local upstream="" upstream_subif="" bridge_name="br-netcfg" dns_csv=""
+	local dhcp_type dhcp_start dhcp_limit dhcp_lease switch_ip switch_mask
+	local lease_spec lease_mac lease_ip lease_name lease_idx=0
+	local raw_leases
+
+	[ -f "${NETCFG_CONF_DIR}/${NETCFG_UCI}" ] || touch "${NETCFG_CONF_DIR}/${NETCFG_UCI}"
+	uci -q get ${NETCFG_UCI}.main >/dev/null 2>&1 || uci set ${NETCFG_UCI}.main='netcfg'
+
+	mode="$(uci -q get ${NETCFG_UCI}.main.mode 2>/dev/null || echo onu_dial)"
+	case "${mode}" in
+		onu_dial|router_dial|switch_dhcp) ;;
+		*) fail_json "不支持的网络设置模式: ${mode}" ;;
+	esac
+
+	enabled="$(uci -q get ${NETCFG_UCI}.main.enabled 2>/dev/null || echo 0)"
+	if [ "${enabled}" != "1" ]; then
+		teardown_netcfg >/dev/null
+		return 0
+	fi
+
+	br_sec="$(find_br_lan_section || true)"
+	[ -n "${br_sec}" ] || fail_json "未找到 br-lan 网桥设备段 (network.@device[*])，拒绝修改以防断网"
+
+	wan_dev="$(resolve_upstream_dev)"
+	[ -n "${wan_dev}" ] || fail_json "无法定位上游光口 (pon / eth)"
+
+	reserved_vids="$(detect_dsa_reserved_vids)"
+	vlan_id="$(uci -q get ${NETCFG_UCI}.main.vlan_id 2>/dev/null || true)"
+	if [ -n "${vlan_id}" ]; then
+		case "${vlan_id}" in
+			*[!0-9]*) fail_json "上网 VLAN ID 必须是 1-4094 的数字或留空" ;;
+		esac
+		[ "${vlan_id}" -ge 1 ] && [ "${vlan_id}" -le 4094 ] || fail_json "上网 VLAN ID 必须在 1 到 4094 之间"
+		for rvid in ${reserved_vids}; do
+			[ "${vlan_id}" = "${rvid}" ] && \
+				fail_json "VLAN ID ${vlan_id} 与内置交换机硬件传输通道冲突 (保留 VID: ${reserved_vids})，请改用其他 VLAN ID"
+		done
+	fi
+	vlan_prio="$(uci -q get ${NETCFG_UCI}.main.vlan_prio 2>/dev/null || true)"
+
+	# Which physical ports does this mode take away from br-lan?
+	case "${mode}" in
+		router_dial)
+			raw_sel="$(uci -q get ${NETCFG_UCI}.main.bridge_ports 2>/dev/null || true)"
+			;;
+		switch_dhcp)
+			raw_sel="$(uci -q get ${NETCFG_UCI}.main.switch_ports 2>/dev/null || true)"
+			;;
+		onu_dial)
+			raw_sel=""
+			;;
+	esac
+
+	if [ "${mode}" != "onu_dial" ]; then
+		pool="$(get_br_lan_port_pool "${br_sec}")"
+		[ -n "${pool}" ] || fail_json "br-lan 下未扫描到可用物理 LAN 端口"
+		for tok in ${raw_sel}; do
+			tok="${tok%%:*}"
+			[ -n "${tok}" ] || continue
+			[ "${tok}" != "${wan_dev}" ] || fail_json "绑定端口 ${tok} 与上游父接口 ${wan_dev} 冲突"
+			case " ${pool} " in
+				*" ${tok} "*) sel_ports="$(add_unique_word "${sel_ports}" "${tok}")" ;;
+				*) fail_json "端口 ${tok} 不属于 br-lan 物理端口池 (${pool})" ;;
+			esac
+		done
+		sel_ports="$(order_lan_ports "${sel_ports}")"
+		if [ "${mode}" = "router_dial" ]; then
+			[ -n "${sel_ports}" ] || fail_json "路由器拨号模式需至少选择 1 个桥接给下挂路由器的 LAN 口"
+		else
+			[ -n "${sel_ports}" ] || fail_json "交换机模式需至少选择 1 个 LAN 口"
+		fi
+
+		remain_ports=""
+		for tok in ${pool}; do
+			case " ${sel_ports} " in
+				*" ${tok} "*) ;;
+				*) remain_ports="$(add_unique_word "${remain_ports}" "${tok}")" ;;
+			esac
+		done
+		rem_cnt="$(count_words "${remain_ports}")"
+		if [ "${rem_cnt}" -lt 1 ]; then
+			fail_json "防锁死保护已拦截：br-lan 至少必须保留 1 个物理 LAN 口（当前总端口: ${pool}）"
+		fi
+	fi
+
+	# --- tear down whatever this feature created before ---
+	teardown_netcfg_sections
+
+	cur_br_raw="$(get_section_ports_raw "${br_sec}")"
+	saved_specs="$(uci -q get ${NETCFG_UCI}.main._pulled_port_specs 2>/dev/null || true)"
+	merged_specs="$(merge_port_specs "${cur_br_raw}" "${saved_specs}")"
+
+	# --- upstream device (802.1q sub-interface when a VLAN is configured) ---
+	if [ -n "${vlan_id}" ]; then
+		upstream="${wan_dev}.${vlan_id}"
+		uci set network.${NET_PREFIX}_dev='device'
+		uci set network.${NET_PREFIX}_dev.type='8021q'
+		uci set "network.${NET_PREFIX}_dev.ifname=${wan_dev}"
+		uci set "network.${NET_PREFIX}_dev.vid=${vlan_id}"
+		uci set "network.${NET_PREFIX}_dev.name=${upstream}"
+		uci set network.${NET_PREFIX}_dev.rpfilter='0'
+		uci set network.${NET_PREFIX}_dev.ipv6='0'
+		configure_8021q_pcp ${NET_PREFIX}_dev "${vlan_prio}"
+	else
+		upstream="${wan_dev}"
+	fi
+
+	macaddr="$(uci -q get ${NETCFG_UCI}.main.macaddr 2>/dev/null || true)"
+	if [ -n "${macaddr}" ]; then
+		case "${macaddr}" in
+			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
+			*) fail_json "克隆 MAC 地址格式无效: ${macaddr}" ;;
+		esac
+	fi
+
+	case "${mode}" in
+		onu_dial)
+			# --- broadband dial-up: this device owns the WAN session ---
+			proto="$(uci -q get ${NETCFG_UCI}.main.proto 2>/dev/null || echo dhcp)"
+			case "${proto}" in
+				dhcp|pppoe|static) ;;
+				*) fail_json "不支持的拨号协议: ${proto}" ;;
+			esac
+			username="$(uci -q get ${NETCFG_UCI}.main.username 2>/dev/null || true)"
+			password="$(uci -q get ${NETCFG_UCI}.main.password 2>/dev/null || true)"
+			ipaddr="$(uci -q get ${NETCFG_UCI}.main.ipaddr 2>/dev/null || true)"
+			netmask="$(uci -q get ${NETCFG_UCI}.main.netmask 2>/dev/null || echo 255.255.255.0)"
+			gateway="$(uci -q get ${NETCFG_UCI}.main.gateway 2>/dev/null || true)"
+			dns="$(uci -q get ${NETCFG_UCI}.main.dns 2>/dev/null || true)"
+			peerdns="$(uci -q get ${NETCFG_UCI}.main.peerdns 2>/dev/null || echo 1)"
+			defaultroute="$(uci -q get ${NETCFG_UCI}.main.defaultroute 2>/dev/null || echo 1)"
+			metric="$(uci -q get ${NETCFG_UCI}.main.metric 2>/dev/null || echo 10)"
+			mtu="$(uci -q get ${NETCFG_UCI}.main.mtu 2>/dev/null || true)"
+
+			case "${proto}" in
+				pppoe)
+					[ -n "${username}" ] || fail_json "PPPoE 拨号需要填写用户名"
+					;;
+				static)
+					[ -n "${ipaddr}" ] || fail_json "静态 IP 模式需要填写 IPv4 地址"
+					[ -n "${gateway}" ] || fail_json "静态 IP 模式需要填写默认网关"
+					;;
+			esac
+			case "${metric}" in ''|*[!0-9]*) metric=10 ;; esac
+			case "${mtu}" in ''|*[!0-9]*) mtu="" ;; esac
+
+			uci set network.${NET_PREFIX}_wan='interface'
+			uci set "network.${NET_PREFIX}_wan.device=${upstream}"
+			uci set network.${NET_PREFIX}_wan.ipv6='0'
+			uci set "network.${NET_PREFIX}_wan.metric=${metric}"
+			[ "${defaultroute}" = "1" ] && uci set network.${NET_PREFIX}_wan.defaultroute='1'
+			if [ -n "${macaddr}" ]; then
+				uci set "network.${NET_PREFIX}_wan.macaddr=${macaddr}"
+			fi
+			[ -n "${mtu}" ] && uci set "network.${NET_PREFIX}_wan.mtu=${mtu}"
+
+			case "${proto}" in
+				dhcp)
+					uci set network.${NET_PREFIX}_wan.proto='dhcp'
+					uci set network.${NET_PREFIX}_wan.peerdns="$([ "${peerdns}" = "1" ] && echo 1 || echo 0)"
+					;;
+				pppoe)
+					uci set network.${NET_PREFIX}_wan.proto='pppoe'
+					uci set "network.${NET_PREFIX}_wan.username=${username}"
+					uci set "network.${NET_PREFIX}_wan.password=${password}"
+					uci set network.${NET_PREFIX}_wan.peerdns="$([ "${peerdns}" = "1" ] && echo 1 || echo 0)"
+					;;
+				static)
+					uci set network.${NET_PREFIX}_wan.proto='static'
+					uci set "network.${NET_PREFIX}_wan.ipaddr=${ipaddr}"
+					uci set "network.${NET_PREFIX}_wan.netmask=${netmask}"
+					uci set "network.${NET_PREFIX}_wan.gateway=${gateway}"
+					uci set network.${NET_PREFIX}_wan.peerdns='0'
+					if [ -n "${dns}" ]; then
+						dns_csv="$(printf '%s' "${dns}" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++)printf "%s%s",(i>1?",":""),$i}')"
+						[ -n "${dns_csv}" ] && uci add_list "network.${NET_PREFIX}_wan.dns=${dns_csv}"
+					fi
+					;;
+			esac
+
+			# Firewall: NAT zone for the WAN, forwarding from lan
+			uci set firewall.${NET_PREFIX}_wan='zone'
+			uci set firewall.${NET_PREFIX}_wan.name="${NET_PREFIX}_wan"
+			uci set firewall.${NET_PREFIX}_wan.input='REJECT'
+			uci set firewall.${NET_PREFIX}_wan.output='ACCEPT'
+			uci set firewall.${NET_PREFIX}_wan.forward='REJECT'
+			uci set firewall.${NET_PREFIX}_wan.masq='1'
+			uci set firewall.${NET_PREFIX}_wan.mtu_fix='1'
+			uci add_list firewall.${NET_PREFIX}_wan.network="${NET_PREFIX}_wan"
+
+			uci set firewall.${NET_PREFIX}_fwd_lan='forwarding'
+			uci set firewall.${NET_PREFIX}_fwd_lan.src='lan'
+			uci set firewall.${NET_PREFIX}_fwd_lan.dest="${NET_PREFIX}_wan"
+			;;
+
+		router_dial)
+			# --- router bridge: pure layer-2 hand-off, no DHCP, no NAT ---
+			uci set network.${NET_PREFIX}_br='device'
+			uci set "network.${NET_PREFIX}_br.name=${bridge_name}"
+			uci set network.${NET_PREFIX}_br.type='bridge'
+			uci set network.${NET_PREFIX}_br.bridge_empty='1'
+			uci set network.${NET_PREFIX}_br.ipv6='0'
+			uci set network.${NET_PREFIX}_br.rpfilter='0'
+			uci add_list "network.${NET_PREFIX}_br.ports=${upstream}"
+			for tok in ${sel_ports}; do
+				uci add_list "network.${NET_PREFIX}_br.ports=${tok}"
+			done
+
+			uci set network.${NET_PREFIX}_lan='interface'
+			uci set network.${NET_PREFIX}_lan.proto='none'
+			uci set "network.${NET_PREFIX}_lan.device=${bridge_name}"
+			uci set network.${NET_PREFIX}_lan.auto='1'
+			;;
+
+		switch_dhcp)
+			# --- switch: independent L2 segment + this device is the DHCP server ---
+			dhcp_type="$(uci -q get ${NETCFG_UCI}.main.dhcp_type 2>/dev/null || echo dynamic)"
+			case "${dhcp_type}" in
+				dynamic|static) ;;
+				*) fail_json "不支持的 DHCP 类型: ${dhcp_type}" ;;
+			esac
+			dhcp_start="$(uci -q get ${NETCFG_UCI}.main.dhcp_start 2>/dev/null || echo 100)"
+			dhcp_limit="$(uci -q get ${NETCFG_UCI}.main.dhcp_limit 2>/dev/null || echo 100)"
+			dhcp_lease="$(uci -q get ${NETCFG_UCI}.main.dhcp_leasetime 2>/dev/null || echo 12h)"
+			switch_ip="$(uci -q get ${NETCFG_UCI}.main.switch_ipaddr 2>/dev/null || echo 192.168.88.1)"
+			switch_mask="$(uci -q get ${NETCFG_UCI}.main.switch_netmask 2>/dev/null || echo 255.255.255.0)"
+
+			case "${dhcp_start}" in ''|*[!0-9]*) dhcp_start=100 ;; esac
+			case "${dhcp_limit}" in ''|*[!0-9]*) dhcp_limit=100 ;; esac
+			[ -n "${switch_ip}" ] || fail_json "交换机模式需要填写本机管理地址"
+
+			uci set network.${NET_PREFIX}_br='device'
+			uci set "network.${NET_PREFIX}_br.name=${bridge_name}"
+			uci set network.${NET_PREFIX}_br.type='bridge'
+			uci set network.${NET_PREFIX}_br.bridge_empty='1'
+			uci set network.${NET_PREFIX}_br.ipv6='0'
+			uci set network.${NET_PREFIX}_br.rpfilter='0'
+			uci add_list "network.${NET_PREFIX}_br.ports=${upstream}"
+			for tok in ${sel_ports}; do
+				uci add_list "network.${NET_PREFIX}_br.ports=${tok}"
+			done
+
+			uci set network.${NET_PREFIX}_lan='interface'
+			uci set network.${NET_PREFIX}_lan.proto='static'
+			uci set "network.${NET_PREFIX}_lan.device=${bridge_name}"
+			uci set "network.${NET_PREFIX}_lan.ipaddr=${switch_ip}"
+			uci set "network.${NET_PREFIX}_lan.netmask=${switch_mask}"
+			uci set network.${NET_PREFIX}_lan.ipv6='0'
+
+			# DHCP server on that segment
+			uci set dhcp.${NET_PREFIX}_lan='dhcp'
+			uci set dhcp.${NET_PREFIX}_lan.interface="${NET_PREFIX}_lan"
+			uci set dhcp.${NET_PREFIX}_lan.dhcpv6='disabled'
+			uci set dhcp.${NET_PREFIX}_lan.ra='disabled'
+			if [ "${dhcp_type}" = "dynamic" ]; then
+				uci set "dhcp.${NET_PREFIX}_lan.start=${dhcp_start}"
+				uci set "dhcp.${NET_PREFIX}_lan.limit=${dhcp_limit}"
+				uci set "dhcp.${NET_PREFIX}_lan.leasetime=${dhcp_lease}"
+				uci set dhcp.${NET_PREFIX}_lan.force='1'
+			else
+				# static bindings: every lease is one dnsmasq host entry
+				raw_leases="$(uci -q get ${NETCFG_UCI}.main.static_leases 2>/dev/null || true)"
+				for lease_spec in ${raw_leases}; do
+					lease_mac="${lease_spec%%=*}"
+					lease_ip="${lease_spec#*=}"
+					[ "${lease_mac}" = "${lease_spec}" ] && continue
+					[ -n "${lease_mac}" ] && [ -n "${lease_ip}" ] || continue
+					lease_idx=$((lease_idx + 1))
+					uci set "dhcp.${NET_PREFIX}_host_${lease_idx}"='host'
+					uci set "dhcp.${NET_PREFIX}_host_${lease_idx}.name=netcfg-${lease_idx}"
+					uci set "dhcp.${NET_PREFIX}_host_${lease_idx}.mac=${lease_mac}"
+					uci set "dhcp.${NET_PREFIX}_host_${lease_idx}.ip=${lease_ip}"
+					uci set "dhcp.${NET_PREFIX}_host_${lease_idx}.leasetime=${dhcp_lease}"
+				done
+				[ "${lease_idx}" -gt 0 ] || fail_json "静态 DHCP 模式尚未配置任何 MAC/IP 绑定"
+			fi
+
+			# Firewall: allow DHCP/DNS towards this device, no forwarding out
+			uci set firewall.${NET_PREFIX}_lan='zone'
+			uci set firewall.${NET_PREFIX}_lan.name="${NET_PREFIX}_lan"
+			uci set firewall.${NET_PREFIX}_lan.input='REJECT'
+			uci set firewall.${NET_PREFIX}_lan.output='ACCEPT'
+			uci set firewall.${NET_PREFIX}_lan.forward='REJECT'
+			uci add_list firewall.${NET_PREFIX}_lan.network="${NET_PREFIX}_lan"
+
+			uci set firewall.${NET_PREFIX}_lan_dhcp='rule'
+			uci set firewall.${NET_PREFIX}_lan_dhcp.name='ZTE-NETCFG-Allow-DHCP'
+			uci set firewall.${NET_PREFIX}_lan_dhcp.src="${NET_PREFIX}_lan"
+			uci set firewall.${NET_PREFIX}_lan_dhcp.proto='udp'
+			uci set firewall.${NET_PREFIX}_lan_dhcp.dest_port='67'
+			uci set firewall.${NET_PREFIX}_lan_dhcp.family='ipv4'
+			uci set firewall.${NET_PREFIX}_lan_dhcp.target='ACCEPT'
+
+			uci set firewall.${NET_PREFIX}_lan_dns='rule'
+			uci set firewall.${NET_PREFIX}_lan_dns.name='ZTE-NETCFG-Allow-DNS'
+			uci set firewall.${NET_PREFIX}_lan_dns.src="${NET_PREFIX}_lan"
+			uci set firewall.${NET_PREFIX}_lan_dns.proto='tcp udp'
+			uci set firewall.${NET_PREFIX}_lan_dns.dest_port='53'
+			uci set firewall.${NET_PREFIX}_lan_dns.family='ipv4'
+			uci set firewall.${NET_PREFIX}_lan_dns.target='ACCEPT'
+			;;
+	esac
+
+	# --- reconcile br-lan ports ---
+	if [ "${mode}" != "onu_dial" ]; then
+		set_bridge_ports "${br_sec}" "${remain_ports}" "${merged_specs}"
+		uci -q delete ${NETCFG_UCI}.main._pulled_ports 2>/dev/null || true
+		uci -q delete ${NETCFG_UCI}.main._pulled_port_specs 2>/dev/null || true
+		for tok in ${sel_ports}; do
+			uci add_list "${NETCFG_UCI}.main._pulled_ports=${tok}"
+			for spec in ${merged_specs}; do
+				if [ "${spec%%:*}" = "${tok}" ]; then
+					uci add_list "${NETCFG_UCI}.main._pulled_port_specs=${spec}"
+					break
+				fi
+			done
+		done
+	fi
+
+	uci -q commit ${NETCFG_UCI} 2>/dev/null || true
+	uci -q commit network 2>/dev/null || true
+	uci -q commit dhcp 2>/dev/null || true
+	uci -q commit firewall 2>/dev/null || true
+
+	reload_system_services 0
+
+	for tok in default "${upstream}" "${bridge_name}"; do
+		[ -n "${tok}" ] && [ -w "/proc/sys/net/ipv4/conf/${tok}/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/${tok}/rp_filter" 2>/dev/null || true
+	done
+
+	logger -t zte-netcfg "Applied network mode=${mode} upstream=${upstream} ports=(${sel_ports}) br-lan=(${remain_ports})"
+}
+
+# Remove only the sections this feature owns.
+teardown_netcfg_sections() {
+	delete_netcfg_sections network
+	delete_netcfg_sections dhcp
+	delete_netcfg_sections firewall
+}
+
+# Full teardown: drop our sections and give the ports back to br-lan.
+teardown_netcfg() {
+	local br_sec
+
+	br_sec="$(find_br_lan_section || true)"
+
+	teardown_netcfg_sections
+
+	if [ -n "${br_sec}" ]; then
+		restore_br_lan_ports
+	fi
+
+	uci -q commit ${NETCFG_UCI} 2>/dev/null || true
+	uci -q commit network 2>/dev/null || true
+	uci -q commit dhcp 2>/dev/null || true
+	uci -q commit firewall 2>/dev/null || true
+
+	ip link del br-netcfg 2>/dev/null || true
+
+	reload_system_services 0
+	logger -t zte-netcfg "Disabled network settings and restored ports to br-lan"
+}
+
+cmd="${1:-status}"
+
+case "${cmd}" in
+	status)
+		emit_status_json
+		;;
+	apply)
+		acquire_lock
+		apply_netcfg
+		printf '{"ok":true}\n'
+		;;
+	disable)
+		acquire_lock
+		teardown_netcfg
+		printf '{"ok":true}\n'
+		;;
+	*)
+		printf 'Usage: zte-netcfg-ctl {status|apply|disable}\n' >&2
+		exit 1
+		;;
+esac
