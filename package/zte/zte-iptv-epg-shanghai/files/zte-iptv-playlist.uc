@@ -650,7 +650,9 @@ function write_m3u(merged, router_ip, port) {
 		let id = replace('' + (ch.id || ch.pid || ''), /"/g, "'");
 		let no = (ch.no && ch.no > 0) ? ch.no : (count + 1);
 		push(lines, '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name + '" group-title="IPTV",' + name);
-		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + target);
+		// /stream/ keeps rtp2httpd on its HTTP proxy path; a /rtp/ HTTP URL is
+		// rewritten back to local multicast by rtp2httpd and fails off-LAN.
+		push(lines, 'http://' + router_ip + ':' + port + '/stream/' + target);
 		count++;
 	}
 	if (count == 0)
