@@ -2301,7 +2301,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zaudit-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('zte-audit/zte-audit.css') + '?v=1.0.0-r18';
+			link.href = L.resource('zte-audit/zte-audit.css') + '?v=1.0.0-r19';
 			document.head.appendChild(link);
 		}
 		return Promise.all([

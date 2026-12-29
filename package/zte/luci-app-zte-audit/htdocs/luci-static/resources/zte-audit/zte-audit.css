@@ -1115,8 +1115,12 @@
 
 :root[data-darkmode="true"] .zaudit-root,
 :root[data-design-dark="true"] .zaudit-root,
+:root[data-theme="dark"] .zaudit-root,
+:root[data-argon-mode="dark"] .zaudit-root,
 :root[data-darkmode="true"] .zaudit-detail-grid,
-:root[data-design-dark="true"] .zaudit-detail-grid {
+:root[data-design-dark="true"] .zaudit-detail-grid,
+:root[data-theme="dark"] .zaudit-detail-grid,
+:root[data-argon-mode="dark"] .zaudit-detail-grid {
 	--zaudit-accent: var(--primary, #60a5fa);
 	--zaudit-danger: #f87171;
 	--zaudit-warn: #fbbf24;
@@ -1138,13 +1142,15 @@
 }
 
 :root[data-darkmode="true"] .zaudit-b-l4,
-:root[data-design-dark="true"] .zaudit-b-l4 {
+:root[data-design-dark="true"] .zaudit-b-l4,
+:root[data-theme="dark"] .zaudit-b-l4,
+:root[data-argon-mode="dark"] .zaudit-b-l4 {
 	color: #cbd5e1;
 }
 
 @media (prefers-color-scheme: dark) {
-	:root:not([data-darkmode="false"]):not([data-design-dark="false"]) .zaudit-root,
-	:root:not([data-darkmode="false"]):not([data-design-dark="false"]) .zaudit-detail-grid {
+	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]):not([data-argon-mode="light"]) .zaudit-root,
+	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]):not([data-argon-mode="light"]) .zaudit-detail-grid {
 		--zaudit-accent: var(--primary, #60a5fa);
 		--zaudit-danger: #f87171;
 		--zaudit-warn: #fbbf24;
@@ -1165,7 +1171,7 @@
 		--zaudit-series-l4: #cbd5e1;
 	}
 
-	:root:not([data-darkmode="false"]):not([data-design-dark="false"]) .zaudit-b-l4 {
+	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]):not([data-argon-mode="light"]) .zaudit-b-l4 {
 		color: #cbd5e1;
 	}
 }
@@ -2056,7 +2062,9 @@
 }
 
 :root[data-design-dark="true"] .zaudit-report-tooltip,
-:root[data-darkmode="true"] .zaudit-report-tooltip {
+:root[data-darkmode="true"] .zaudit-report-tooltip,
+:root[data-theme="dark"] .zaudit-report-tooltip,
+:root[data-argon-mode="dark"] .zaudit-report-tooltip {
 	background-color: var(--zaudit-tooltip-bg);
 	color: var(--zaudit-tooltip-fg);
 	border-color: rgba(148, 163, 184, 0.34);
@@ -2909,6 +2917,26 @@
 	gap: 12px;
 	color: var(--zac-text);
 	position: relative;
+}
+
+/* Shield custom headings & button cards from theme-global rules (e.g. Argon)
+ * without raising specificity above single-class .zac-* rules.
+ */
+:where(.zac-shell) h3 {
+	margin: 0;
+	padding: 0;
+	width: auto;
+	background: transparent;
+	border-radius: 0;
+	box-shadow: none;
+}
+
+:where(.zac-shell) button {
+	height: auto;
+	min-height: 0;
+	line-height: inherit;
+	text-transform: none;
+	letter-spacing: normal;
 }
 
 /* Form controls: neutralize luci-theme-design fixed heights */
@@ -4485,9 +4513,11 @@
 :root[data-darkmode="true"] .zaudit-root,
 :root[data-design-dark="true"] .zaudit-root,
 :root[data-theme="dark"] .zaudit-root,
+:root[data-argon-mode="dark"] .zaudit-root,
 :root[data-darkmode="true"] .zaudit-detail-grid,
 :root[data-design-dark="true"] .zaudit-detail-grid,
-:root[data-theme="dark"] .zaudit-detail-grid {
+:root[data-theme="dark"] .zaudit-detail-grid,
+:root[data-argon-mode="dark"] .zaudit-detail-grid {
 	--zac-accent: #7aafff;
 	--zac-accent-fill: #2f6ad4;
 	--zac-accent-hover: #3d7ae6;
@@ -4533,8 +4563,8 @@
 }
 
 @media (prefers-color-scheme: dark) {
-	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]) .zaudit-root,
-	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]) .zaudit-detail-grid {
+	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]):not([data-argon-mode="light"]) .zaudit-root,
+	:root:not([data-darkmode="false"]):not([data-design-dark="false"]):not([data-theme="light"]):not([data-argon-mode="light"]) .zaudit-detail-grid {
 		--zac-accent: #7aafff;
 		--zac-accent-fill: #2f6ad4;
 		--zac-accent-hover: #3d7ae6;
@@ -4579,12 +4609,15 @@
 :root[data-darkmode="true"] .zac-shell .zac-btn.is-primary,
 :root[data-design-dark="true"] .zac-shell .zac-btn.is-primary,
 :root[data-theme="dark"] .zac-shell .zac-btn.is-primary,
+:root[data-argon-mode="dark"] .zac-shell .zac-btn.is-primary,
 :root[data-darkmode="true"] .zac-shell .zac-seg-btn.is-active,
 :root[data-design-dark="true"] .zac-shell .zac-seg-btn.is-active,
 :root[data-theme="dark"] .zac-shell .zac-seg-btn.is-active,
+:root[data-argon-mode="dark"] .zac-shell .zac-seg-btn.is-active,
 :root[data-darkmode="true"] .zaudit-root .zaudit-btn-accent,
 :root[data-design-dark="true"] .zaudit-root .zaudit-btn-accent,
-:root[data-theme="dark"] .zaudit-root .zaudit-btn-accent {
+:root[data-theme="dark"] .zaudit-root .zaudit-btn-accent,
+:root[data-argon-mode="dark"] .zaudit-root .zaudit-btn-accent {
 	background: #2f6ad4 !important;
 	border-color: #2f6ad4 !important;
 	color: #fff !important;
@@ -4593,12 +4626,15 @@
 :root[data-darkmode="true"] .zac-shell .zac-btn.is-danger,
 :root[data-design-dark="true"] .zac-shell .zac-btn.is-danger,
 :root[data-theme="dark"] .zac-shell .zac-btn.is-danger,
+:root[data-argon-mode="dark"] .zac-shell .zac-btn.is-danger,
 :root[data-darkmode="true"] .zaudit-root .zaudit-btn-danger,
 :root[data-design-dark="true"] .zaudit-root .zaudit-btn-danger,
 :root[data-theme="dark"] .zaudit-root .zaudit-btn-danger,
+:root[data-argon-mode="dark"] .zaudit-root .zaudit-btn-danger,
 :root[data-darkmode="true"] .zac-shell .zac-nav-badge,
 :root[data-design-dark="true"] .zac-shell .zac-nav-badge,
-:root[data-theme="dark"] .zac-shell .zac-nav-badge {
+:root[data-theme="dark"] .zac-shell .zac-nav-badge,
+:root[data-argon-mode="dark"] .zac-shell .zac-nav-badge {
 	background: #c0392b !important;
 	border-color: #c0392b !important;
 	color: #fff !important;
@@ -4912,7 +4948,8 @@
 
 :root[data-darkmode="true"] .zaudit-root .zaudit-tooltip,
 :root[data-design-dark="true"] .zaudit-root .zaudit-tooltip,
-:root[data-theme="dark"] .zaudit-root .zaudit-tooltip {
+:root[data-theme="dark"] .zaudit-root .zaudit-tooltip,
+:root[data-argon-mode="dark"] .zaudit-root .zaudit-tooltip {
 	background: #121c2b;
 	color: #e9eff8;
 	border-color: #3a4e69;
