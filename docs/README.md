@@ -11,6 +11,7 @@
 | **`diagnostics/`** | [硬件自检、常见排障与提单指南](diagnostics/selftest-and-troubleshooting.md) ([English](diagnostics/selftest-and-troubleshooting.en.md)) | `zwrt-ppu-selftest` 10 域自检与 `nnp_direct_ft_selftest.sh` 说明、光口/桥接/无线/流控排查方法，以及提单脱敏须知 |
 | **`architecture/`** | **[NNP 架构对比、SDT 表清单与外挂指令槽开发](architecture/nnp-architecture-and-ext-hooks.md)** ([English](architecture/nnp-architecture-and-ext-hooks.en.md))<br>**[NNP 外挂指令槽使用总表与申请表](architecture/nnp-ext-hooks-slot-ledger.md)** ([English](architecture/nnp-ext-hooks-slot-ledger.en.md)) | NNP vs OEM 全维度对比、当前全部 SDT/DDR 表项与 12 特性位、`nnp_ext_api.h` 外挂指令槽开发、现网槽位总表与社区 PR 申请规范 |
 | **`development/`** | [新机型适配与 PR 提交规范](development/new-device-and-pr-guide.md) ([English](development/new-device-and-pr-guide.en.md)) | 适配新光猫前需采集的 10 项原厂硬件参数、`.dts + .mk` 编写模板、内核补丁 `0-offset` 要求与微码修改规范 |
+| **`development/`** | [G7615 V1 电信 VID 105 下行 FTTR 调试记录](development/g7615-v1-fttr.md) ([English](development/g7615-v1-fttr.en.md)) | 禁光 RAM 实测、引脚复用、FPGA 与 UX3326 检查及待验证项 |
 | **上海电信 IPTV** | [上海电信 A+B 双平面 IPTV 配置](iptv-shanghai.md) ([English](iptv-shanghai.en.md)) | A+B 混合口桥接拓扑（VLAN 1 未标记 + VLAN 85 标记）、插件预设值与 Option 125 自动注入、验证与排障 |
 
 ## 常用入口
