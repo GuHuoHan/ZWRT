@@ -71,6 +71,7 @@
 | **中兴 ZXHN G7615V2** *(联通 FTTR `vid=77`)* | `zte_g7615v2` | <kbd>🔵 测试中</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-g7615v2.md](ttl-flash-g7615v2.md) |
 | **中兴 ZXHN F7615UV3b** *(联通 FTTR `vid=63`)* | `zte_f7615uv3b` | <kbd>🔵 测试中</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7615uv3b.md](ttl-flash-f7615uv3b.md) |
 | **创维 Skyworth SK-D849N CU** *(联通 `vid=2`)* | `skyworth_sk-d849n-cu` | <kbd>🔵 测试中</kbd> | `nand-ubi` 需改 env (`22M @0x200000 + 224M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d849n-cu.md](ttl-flash-sk-d849n-cu.md) |
+| **创维 Skyworth SK-D849N CM** *(移动 `vid=2`)* | `skyworth_sk-d849n-cm` | <kbd>🟢 已验证</kbd> | 原厂 `zxboot-ubi`（`32M @0x2200000` 纯 FIT `kernel1` + `196M` 拼接 UBI），免改 env | `initramfs.itb` + `squashfs-sysupgrade.bin` | [ttl-flash-sk-d849n-cm.md](ttl-flash-sk-d849n-cm.md) |
 | **中移铁通 CMDC DCMG150** *(并行 NAND + FTTR)* | `cmdc_dcmg150` | <kbd>🟡 部分可用</kbd> | 原厂 `zxboot-ubi`（32 MiB 内核槽 + 185 MiB UBI），已验证持久化及冷启动 | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-dcmg150.md](ttl-flash-dcmg150.md) |
 | **中国移动 FXM6000** *(繁星并行 NAND FTTR)* | `cmcc_fxm6000` | <kbd>🟢 已验证</kbd> | 原厂 `zxboot-ubi`（32 MiB 内核槽 + 185 MiB UBI），已验证持久化冷启动与 `sysupgrade` | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-fxm6000.md](ttl-flash-fxm6000.md) |
 | **中兴 ZXHN G7611V2** *(4×1G + 内部 FTTR `vid=81`)* | `zte_g7611v2` | <kbd>🧪 仅内存版</kbd> | TFTP 内存引导（全原厂分区只读） | 仅 `initramfs.itb` | 下方第三节通用 TFTP 内存启动步骤 |
