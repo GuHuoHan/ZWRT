@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fttrd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=37
+PKG_RELEASE:=38
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_g7615-ct105-ddm CONFIG_PACKAGE_zte-fttrd
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
@@ -25,7 +25,7 @@ define Package/g7615-ct105-ddm
   CATEGORY:=Network
   SUBMENU:=PON & Optical
   TITLE:=G7615 CT VID 105 raw downstream UX3326 diagnostics
-  DEPENDS:=@TARGET_zte_zx279133
+  DEPENDS:=@TARGET_zte
 endef
 
 define Package/zte-fttrd/conffiles

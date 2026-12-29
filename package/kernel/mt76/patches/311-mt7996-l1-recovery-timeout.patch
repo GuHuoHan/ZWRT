@@ -1,0 +1,23 @@
+From: ZWRT-Mod <zwrt-mod@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: shorten L1 SER state wait timeout to 5 seconds
+
+Slot C's mt76-2026.12.09 already escalates a failed L1 recovery via
+mt7996_mac_reset_l1_abort(), but still waits 30 seconds on an unanswered
+L1 state before triggering the abort. Reduce MT7996_RESET_TIMEOUT to 5 s
+(matching #664 and mt7915, INV-C01 clean).
+
+---
+ mt7996/mt7996.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -22,7 +22,7 @@
+ 
+ #define MT7996_WATCHDOG_TIME		(HZ / 10)
+ #define MT7996_AIRTIME_MISSED_MAX	4
+-#define MT7996_RESET_TIMEOUT		(30 * HZ)
++#define MT7996_RESET_TIMEOUT		(5 * HZ)
+ #define MT7996_TSF_READ_TRIES		3
+ #define MT7996_TSF_READ_SPAN_US		1000
+ #define MT7996_TSF_WRITE_TRIES		2

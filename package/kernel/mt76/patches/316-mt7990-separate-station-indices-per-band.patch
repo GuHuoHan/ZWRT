@@ -15,7 +15,7 @@ use the lower half as before.
 
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1964,7 +1964,17 @@ int mt7996_mac_sta_add_links(struct mt79
+@@ -1964,7 +1964,19 @@ int mt7996_mac_sta_add_links(struct mt79
  	if (!phy)
  		return -EINVAL;
  
@@ -26,9 +26,11 @@ use the lower half as before.
 +	 * of the station. Give each band its own part of the table.
 +	 */
 +	idx = -1;
-+	if (is_mt7990(&dev->mt76) && phy->mt76->band_idx != MT_BAND0)
-+		idx = __mt76_wcid_alloc(dev->mt76.wcid_mask,
-+					MT7996_WTBL_STA / 2, MT7996_WTBL_STA);
++	if (is_mt7990(&dev->mt76) && phy->mt76->band_idx != MT_BAND0) {
++		u16 limit = mt7996_wtbl_sta_limit(dev);
++
++		idx = __mt76_wcid_alloc(dev->mt76.wcid_mask, limit / 2, limit);
++	}
 +	if (idx < 0)
 +		idx = mt76_wcid_alloc(dev->mt76.wcid_mask, mt7996_wtbl_sta_limit(dev));
  	if (idx < 0)

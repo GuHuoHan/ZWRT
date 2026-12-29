@@ -3677,6 +3677,8 @@
 	flex-direction: column;
 	gap: 3px;
 	min-width: 0;
+	height: auto;
+	min-height: 0;
 	padding: 11px 12px;
 	border: 1px solid var(--zac-border);
 	border-radius: var(--zac-radius);

@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=g7615-fttr
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -11,7 +11,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/g7615-fttr
   SUBMENU:=Other modules
   TITLE:=Experimental G7615 V1 CT VID 105 downstream FPGA diagnostics
-  DEPENDS:=@TARGET_zte_zx279133
+  DEPENDS:=@TARGET_zte
   KCONFIG:=CONFIG_SPI_ZX279133_SSP=y
   FILES:=$(PKG_BUILD_DIR)/g7615-fpga.ko \
          $(PKG_BUILD_DIR)/g7615-ux3326.ko
