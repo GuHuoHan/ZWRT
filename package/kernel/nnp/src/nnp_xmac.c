@@ -358,7 +358,9 @@ static int nnp_xpcs_10gbaser_setup(struct nnp_priv *priv)
 	if (ret)
 		return ret;
 	ret = nnp_xpcs_modify(priv, MDIO_MMD_VEND2, MII_BMCR,
-			       BMCR_ANENABLE, 0);
+			       BMCR_ANENABLE | BMCR_ANRESTART |
+			       BMCR_SPEED1000 | BMCR_SPEED100 |
+			       BMCR_FULLDPLX, 0);
 	if (ret)
 		return ret;
 	ret = nnp_xpcs_modify(priv, MDIO_MMD_VEND2, NNP_XPCS_VR_MII_AN_CTRL,
@@ -367,7 +369,8 @@ static int nnp_xpcs_10gbaser_setup(struct nnp_priv *priv)
 	if (ret)
 		return ret;
 	ret = nnp_xpcs_modify(priv, MDIO_MMD_VEND2, NNP_XPCS_VR_MII_DIG_CTRL1,
-			       NNP_XPCS_MAC_AUTO_SW | NNP_XPCS_2G5_EN, 0);
+			       NNP_XPCS_MAC_AUTO_SW | NNP_XPCS_2G5_EN |
+			       BIT(13), 0);
 	if (ret)
 		return ret;
 	ret = nnp_xpcs_modify(priv, MDIO_MMD_PCS,
