@@ -1515,6 +1515,184 @@ static void test_g100_p0_tok_pressure_and_5_topologies(void)
 	printf("[PASS] G100 P0 per-band/2-HIF tok_pressure + THR=8 + 11-scenario AQL/PLCR regression\n");
 }
 
+/* ============================================================================
+ * Issue #742: Direct-WED Async RX BAR Queue State Machine Regression
+ *   Covers coalescing, 64-slot overflow, round-robin anti-starvation,
+ *   per-(wcid,tid) transition busy_mask suppression, LRU eviction purge,
+ *   and stop/release quiesce -> start/claim rearm.
+ * ============================================================================ */
+#define SIM_BA_BAR_SLOTS 64U
+#define SIM_MAX_WCID     4096U
+
+struct sim_ba_bar_entry {
+	uint16_t wcid;
+	uint16_t ssn;
+	uint8_t  tid;
+	uint8_t  valid;
+};
+
+struct sim_ba_bar_state {
+	bool closing;
+	uint8_t rr;
+	uint8_t busy_mask[SIM_MAX_WCID];
+	struct sim_ba_bar_entry q[SIM_BA_BAR_SLOTS];
+	uint64_t queued;
+	uint64_t done;
+	uint64_t coalesced;
+	uint64_t suppressed;
+	uint64_t overflow;
+};
+
+static void sim_ba_bar_purge(struct sim_ba_bar_state *s, uint16_t wcid, uint8_t tid)
+{
+	for (unsigned int i = 0U; i < SIM_BA_BAR_SLOTS; ++i) {
+		if (s->q[i].valid && s->q[i].wcid == wcid && s->q[i].tid == tid)
+			s->q[i].valid = 0U;
+	}
+}
+
+static bool sim_ba_bar_enqueue(struct sim_ba_bar_state *s,
+			       uint16_t wcid, uint8_t tid, uint16_t ssn)
+{
+	int free_idx = -1;
+
+	tid &= 0x7U;
+	if (wcid == 0U || wcid >= SIM_MAX_WCID || s->closing)
+		return false;
+	if (s->busy_mask[wcid] & (uint8_t)(1U << tid)) {
+		s->suppressed++;
+		return false;
+	}
+	for (unsigned int i = 0U; i < SIM_BA_BAR_SLOTS; ++i) {
+		if (s->q[i].valid) {
+			if (s->q[i].wcid == wcid && s->q[i].tid == tid) {
+				s->q[i].ssn = ssn & 0x0fffU;
+				s->coalesced++;
+				return true;
+			}
+		} else if (free_idx < 0) {
+			free_idx = (int)i;
+		}
+	}
+	if (free_idx >= 0) {
+		s->q[free_idx].wcid = wcid;
+		s->q[free_idx].tid = tid;
+		s->q[free_idx].ssn = ssn & 0x0fffU;
+		s->q[free_idx].valid = 1U;
+		s->queued++;
+		return true;
+	}
+	s->overflow++;
+	return false;
+}
+
+static bool sim_ba_bar_pop(struct sim_ba_bar_state *s,
+			   uint16_t *wcid, uint8_t *tid, uint16_t *ssn)
+{
+	unsigned int start;
+
+	if (s->closing) {
+		memset(s->q, 0, sizeof(s->q));
+		s->rr = 0U;
+		return false;
+	}
+	start = s->rr;
+	for (unsigned int i = 0U; i < SIM_BA_BAR_SLOTS; ++i) {
+		unsigned int idx = (start + i) % SIM_BA_BAR_SLOTS;
+
+		if (!s->q[idx].valid)
+			continue;
+		*wcid = s->q[idx].wcid;
+		*tid = s->q[idx].tid;
+		*ssn = s->q[idx].ssn;
+		s->q[idx].valid = 0U;
+		s->rr = (uint8_t)((idx + 1U) % SIM_BA_BAR_SLOTS);
+		s->done++;
+		return true;
+	}
+	return false;
+}
+
+static void sim_ba_bar_quiesce(struct sim_ba_bar_state *s)
+{
+	s->closing = true;
+	memset(s->q, 0, sizeof(s->q));
+	s->rr = 0U;
+}
+
+static void sim_ba_bar_rearm(struct sim_ba_bar_state *s)
+{
+	s->closing = false;
+	s->rr = 0U;
+}
+
+static void test_issue742_async_ba_bar_queue(void)
+{
+	struct sim_ba_bar_state st;
+	uint16_t wcid = 0U, ssn = 0U;
+	uint8_t tid = 0U;
+
+	memset(&st, 0, sizeof(st));
+
+	/* 1. Coalescing keeps latest 12-bit SSN per (wcid, tid) */
+	assert(sim_ba_bar_enqueue(&st, 10U, 0U, 0x100U));
+	assert(sim_ba_bar_enqueue(&st, 10U, 0U, 0x1fffU));
+	assert(st.queued == 1ULL && st.coalesced == 1ULL);
+	assert(sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+	assert(wcid == 10U && tid == 0U && ssn == 0x0fffU);
+	assert(!sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+
+	/* 2. 64-slot saturation + overflow + round-robin fairness */
+	st.rr = 0U;
+	for (uint16_t i = 0U; i < SIM_BA_BAR_SLOTS; ++i)
+		assert(sim_ba_bar_enqueue(&st, (uint16_t)(100U + i), 3U, i));
+	assert(!sim_ba_bar_enqueue(&st, 999U, 3U, 77U));
+	assert(st.overflow == 1ULL);
+
+	/* Repeatedly re-enqueue slot 0; round-robin must still visit slot 63 */
+	bool saw_slot63 = false;
+	for (unsigned int step = 0U; step < SIM_BA_BAR_SLOTS; ++step) {
+		assert(sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+		if (wcid == (uint16_t)(100U + SIM_BA_BAR_SLOTS - 1U))
+			saw_slot63 = true;
+		if (step == 0U)
+			assert(sim_ba_bar_enqueue(&st, 100U, 3U, 0x555U));
+	}
+	assert(saw_slot63);
+	while (sim_ba_bar_pop(&st, &wcid, &tid, &ssn))
+		;
+
+	/* 3. Per-(wcid,tid) busy_mask suppresses late NAPI BAR during START/STOP */
+	assert(sim_ba_bar_enqueue(&st, 42U, 5U, 123U));
+	assert(sim_ba_bar_enqueue(&st, 43U, 5U, 456U));
+	st.busy_mask[42U] |= (uint8_t)(1U << 5U);
+	sim_ba_bar_purge(&st, 42U, 5U);
+	/* Late BAR for (42,5) must be suppressed; unrelated (44,5) still queues */
+	assert(!sim_ba_bar_enqueue(&st, 42U, 5U, 124U));
+	assert(st.suppressed == 1ULL);
+	assert(sim_ba_bar_enqueue(&st, 44U, 5U, 789U));
+	/* LRU eviction of (43,5) purges its stale BAR */
+	sim_ba_bar_purge(&st, 43U, 5U);
+	st.busy_mask[42U] &= (uint8_t)~(1U << 5U);
+	/* Only (44,5) should remain */
+	assert(sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+	assert(wcid == 44U && tid == 5U && ssn == 789U);
+	assert(!sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+	/* After transition finishes, (42,5) accepts fresh BARs again */
+	assert(sim_ba_bar_enqueue(&st, 42U, 5U, 200U));
+
+	/* 4. stop/release quiesce drops pending & incoming BARs; start/claim rearms */
+	sim_ba_bar_quiesce(&st);
+	assert(!sim_ba_bar_enqueue(&st, 42U, 5U, 201U));
+	assert(!sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+	sim_ba_bar_rearm(&st);
+	assert(sim_ba_bar_enqueue(&st, 42U, 5U, 202U));
+	assert(sim_ba_bar_pop(&st, &wcid, &tid, &ssn));
+	assert(wcid == 42U && tid == 5U && ssn == 202U);
+
+	printf("[PASS] Issue #742 async RX BAR queue (coalesce/overflow/RR/busy_mask/evict/quiesce)\n");
+}
+
 int main(void)
 {
 	test_v1_1_multibssid_and_warmup();
@@ -1526,6 +1704,7 @@ int main(void)
 	test_zx133_woe_tx_and_cut_through();
 	test_v2_connac2_tokens_and_wire_abi();
 	test_g100_p0_tok_pressure_and_5_topologies();
+	test_issue742_async_ba_bar_queue();
 	printf("ALL_V1_V2_HOST_REGRESSION_TESTS_PASS\n");
 	return 0;
 }

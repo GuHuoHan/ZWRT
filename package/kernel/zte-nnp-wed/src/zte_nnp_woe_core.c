@@ -964,13 +964,7 @@ int zte_nnp_woe_claim(enum zte_nnp_woe_profile prof, const char *owner_tag,
 			mutex_unlock(&w->lease_lock);
 			return -EPROBE_DEFER;
 		}
-		{
-			unsigned long bar_flags;
-
-			spin_lock_irqsave(&w->ba_bar_lock, bar_flags);
-			w->ba_bar_closing = false;
-			spin_unlock_irqrestore(&w->ba_bar_lock, bar_flags);
-		}
+		zte_nnp_wed_ba_bar_rearm(w);
 		zte_nnp_woe_hw_program_desc_mode(w, desc_mode);
 
 		num_bands = (prof == ZTE_WOE_PROF_MTK_CONNAC3_3B) ?
@@ -1350,6 +1344,7 @@ static int zte_nnp_woe_probe(struct platform_device *pdev)
 
 	spin_lock_init(&w->ba_downgrade_lock);
 	INIT_WORK(&w->ba_downgrade_work, zte_nnp_wed_ba_downgrade_work_fn);
+	mutex_init(&w->ba_session_lock);
 	spin_lock_init(&w->ba_bar_lock);
 	INIT_WORK(&w->ba_bar_work, zte_nnp_wed_ba_bar_work_fn);
 	INIT_WORK(&w->bridge_resync_work, zte_nnp_wed_bridge_resync_work_fn);

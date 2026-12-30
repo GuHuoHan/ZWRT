@@ -77,6 +77,20 @@ static int zte_wed_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "rx_reo_trap_ok=%llu rx_reo_bar_drops=%llu rx_reo_flag9=%llu rx_bad_pa=%llu\n",
 		   w->rx_reo_trap_ok, w->rx_reo_bar_drops,
 		   w->rx_reo_flag9_downgrades, w->rx_bad_pa_drops);
+	{
+		unsigned long bar_flags;
+		u64 bar_q, bar_coal, bar_supp, bar_ovf;
+
+		spin_lock_irqsave(&w->ba_bar_lock, bar_flags);
+		bar_q = w->rx_ba_bar_queued;
+		bar_coal = w->rx_ba_bar_coalesced;
+		bar_supp = w->rx_ba_bar_suppressed;
+		bar_ovf = w->rx_ba_bar_overflow;
+		spin_unlock_irqrestore(&w->ba_bar_lock, bar_flags);
+		seq_printf(m, "rx_ba_bar queued=%llu done=%llu coalesced=%llu suppressed=%llu overflow=%llu\n",
+			   bar_q, READ_ONCE(w->rx_ba_bar_done),
+			   bar_coal, bar_supp, bar_ovf);
+	}
 
 	for (b = 0U; b < w->max_bands; ++b) {
 		struct zte_nnp_woe_band_ctx *bc = &w->bands[b];
