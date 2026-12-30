@@ -1,6 +1,8 @@
 name: Cache prebuilt llvm-bpf
 
 on:
+  push:
+    branches: [ci/llvm-bpf-cache]
   workflow_dispatch:
 
 jobs:
