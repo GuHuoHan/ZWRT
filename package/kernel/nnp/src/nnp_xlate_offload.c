@@ -284,11 +284,13 @@ static int nnp_xlate_apply_companion_nh(const struct nnp_priv *priv,
 					struct nnp_nh_spec *nh)
 {
 	bool in_comp, out_comp;
+	u8 comp_port;
 
-	if (!priv->companion_port)
+	if (!priv->companion_port || !READ_ONCE(priv->companion_lan_ndev))
 		return 0;
-	in_comp = (in_port6 == priv->primary_hw_port);
-	out_comp = (nh->dst_port6 == priv->primary_hw_port);
+	comp_port = nnp_effective_comp_hw_port(priv);
+	in_comp = (in_port6 == comp_port);
+	out_comp = (nh->dst_port6 == comp_port);
 	if (in_comp && out_comp)
 		return -EOPNOTSUPP;
 	if (in_comp && in_vid12)

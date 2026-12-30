@@ -1295,6 +1295,7 @@ static void print_usage(void)
 		"  hw-snapshot [--file <path>]\n"
 		"  me-stats [--file <path>]\n"
 		"  ft-stats [--file <path>]\n"
+		"  fttr-fdb [--file <path>]\n"
 		"  ft-ctl <enable|disable|auto> [--file <path>]\n"
 		"  probe-diag [--file <path>]\n"
 		"  plcr-compile <cir_kbps> <cbs_bytes> <pir_kbps> <pbs_bytes>\n"
@@ -1355,6 +1356,9 @@ int main(int argc, char **argv)
 	if (strcmp(sub, "ft-stats") == 0)
 		return cat_debugfs_leaf(NNP_DEFAULT_DBG_DIR "/ft_stats",
 					"--ft-file", argc - 2, argv + 2);
+	if (strcmp(sub, "fttr-fdb") == 0)
+		return cat_debugfs_leaf(NNP_DEFAULT_DBG_DIR "/fttr_fdb",
+					"--fttr-file", argc - 2, argv + 2);
 	if (strcmp(sub, "probe-diag") == 0)
 		return cat_debugfs_leaf(NNP_DEFAULT_DBG_DIR "/probe_hw_diag",
 					"--diag-file", argc - 2, argv + 2);

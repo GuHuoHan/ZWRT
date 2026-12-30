@@ -1953,9 +1953,7 @@ static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
 	}
 	if (priv->companion_port &&
 	    dev == READ_ONCE(priv->companion_lan_ndev)) {
-		*out_hw_port = priv->primary_hw_port ?
-			       priv->primary_hw_port :
-			       NNP_DEFAULT_PRIMARY_HW_PORT;
+		*out_hw_port = nnp_effective_comp_hw_port(priv);
 		return 0;
 	}
 	if (priv->companion_port &&
@@ -2490,7 +2488,7 @@ static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
 	    in_port == NNP_NNP_FTTR_UNI_PORT)
 		ndev = priv->companion_fttr_ndev;
 	else if (priv->companion_port && priv->companion_lan_ndev &&
-		 priv->primary_hw_port == in_port)
+		 nnp_effective_comp_hw_port(priv) == in_port)
 		ndev = priv->companion_lan_ndev;
 	else if (priv->primary_ndev && priv->primary_hw_port == in_port)
 		ndev = priv->primary_ndev;

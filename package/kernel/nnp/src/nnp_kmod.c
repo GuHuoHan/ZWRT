@@ -759,6 +759,7 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 
 						if (rx_info.valid_frame) {
 							u16 len = rx_info.frame_len;
+							u8 eff_port = rx_info.src_hw_port;
 
 							dma_sync_single_for_cpu(
 								priv->dev,
@@ -770,7 +771,6 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 								priv->rx_pool[found].virt, len);
 							{
 								u8 raw_port = (u8)((w1 >> 16) & 0x3fU);
-								u8 eff_port = rx_info.src_hw_port;
 
 								if (unlikely(m3 == 0x46545232U &&
 									     priv->companion_port))
@@ -808,51 +808,58 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 									priv->rx_pool[found].virt,
 									len);
 								if (unlikely(priv->companion_port &&
-									     rx_dev == priv->primary_ndev &&
-									     skb->len >= ETH_HLEN + 4U)) {
-									u16 ctpid = get_unaligned_be16(
-										skb->data + 2U * ETH_ALEN);
+									     eff_port == nnp_effective_comp_hw_port(priv))) {
 									struct net_device *cdev = NULL;
 
-									if (ctpid == 0x0703U) {
-										cdev = READ_ONCE(priv->companion_lan_ndev);
-										if (cdev) {
-											memmove(skb->data + 4U, skb->data,
-												2U * ETH_ALEN);
-											skb_pull(skb, 4U);
-											rx_dev = cdev;
-										}
-									} else if (ctpid == 0x0701U) {
-										cdev = READ_ONCE(priv->companion_miniolt_ndev);
-										if (cdev)
-											rx_dev = cdev;
-									} else if (ctpid == 0x0702U) {
-										cdev = READ_ONCE(priv->companion_fttr_ndev);
-										if (cdev) {
-											u16 in_gem16 = get_unaligned_be16(
-												skb->data + 2U * ETH_ALEN + 2U);
-											u16 inner_vid12 = 0U;
+									if (skb->len >= ETH_HLEN + 4U) {
+										u16 ctpid = get_unaligned_be16(
+											skb->data + 2U * ETH_ALEN);
 
-											memmove(skb->data + 4U, skb->data,
-												2U * ETH_ALEN);
-											skb_pull(skb, 4U);
-											if (skb->len >= ETH_HLEN + 4U) {
-												u16 itpid = get_unaligned_be16(
-													skb->data + 2U * ETH_ALEN);
-
-												if (itpid == ETH_P_8021Q ||
-												    itpid == ETH_P_8021AD)
-													inner_vid12 = get_unaligned_be16(
-														skb->data + 2U * ETH_ALEN + 2U) &
-														0x0fffU;
+										if (ctpid == 0x0703U) {
+											cdev = READ_ONCE(priv->companion_lan_ndev);
+											if (cdev) {
+												memmove(skb->data + 4U, skb->data,
+													2U * ETH_ALEN);
+												skb_pull(skb, 4U);
+												rx_dev = cdev;
 											}
-											nnp_fttr_learn_rx(
-												vpriv,
-												skb->data + ETH_ALEN,
-												inner_vid12,
-												in_gem16);
-											rx_dev = cdev;
+										} else if (ctpid == 0x0701U) {
+											cdev = READ_ONCE(priv->companion_miniolt_ndev);
+											if (cdev)
+												rx_dev = cdev;
+										} else if (ctpid == 0x0702U) {
+											cdev = READ_ONCE(priv->companion_fttr_ndev);
+											if (cdev) {
+												u16 in_gem16 = get_unaligned_be16(
+													skb->data + 2U * ETH_ALEN + 2U);
+												u16 inner_vid12 = 0U;
+
+												memmove(skb->data + 4U, skb->data,
+													2U * ETH_ALEN);
+												skb_pull(skb, 4U);
+												if (skb->len >= ETH_HLEN + 4U) {
+													u16 itpid = get_unaligned_be16(
+														skb->data + 2U * ETH_ALEN);
+
+													if (itpid == ETH_P_8021Q ||
+													    itpid == ETH_P_8021AD)
+														inner_vid12 = get_unaligned_be16(
+															skb->data + 2U * ETH_ALEN + 2U) &
+															0x0fffU;
+												}
+												nnp_fttr_learn_rx(
+													vpriv,
+													skb->data + ETH_ALEN,
+													inner_vid12,
+													in_gem16);
+												rx_dev = cdev;
+											}
 										}
+									}
+									if (priv->comp_own_xmac && !cdev) {
+										dev_kfree_skb_any(skb);
+										gs->runt_drops++;
+										goto repost_rx_buf;
 									}
 								}
 								if (unlikely(rx_dev == READ_ONCE(priv->pon_ndev) &&
@@ -2781,7 +2788,8 @@ static int nnp_finalize_spa_and_omci_locked(struct nnp_kmod_priv *vpriv)
 	u32 uni0_pc = adapter_base - 20U;
 	u32 omci_rx_pc = adapter_base - 12U;
 	u32 attr22 = priv->is_zx279132 ? 0U : 0x00c00000U;
-	u32 comp_sel = (priv->primary_hw_port == 6U) ? 12U : 10U;
+	u8 comp_port = nnp_effective_comp_hw_port(priv);
+	u32 comp_sel = (comp_port == 6U) ? 12U : 10U;
 	u64 omci_w[NNP_PON_OMCI_TRAMPOLINE_SLOTS];
 	u32 agclk, idx, cur = 0U;
 	int ret = 0;
@@ -2816,8 +2824,10 @@ static int nnp_finalize_spa_and_omci_locked(struct nnp_kmod_priv *vpriv)
 		u32 port_pc = uni_in_pc + (idx - 1U) * 6U;
 		bool en = (idx <= 5U) ?
 			  (priv->multi_port_mode ||
-			   idx == priv->primary_hw_port) :
-			  (priv->has_pon_port || idx == priv->primary_hw_port);
+			   idx == priv->primary_hw_port ||
+			   (priv->companion_port && idx == comp_port)) :
+			  (priv->has_pon_port || idx == priv->primary_hw_port ||
+			   (priv->companion_port && idx == comp_port));
 
 		ret = nnp_spa_indirect_read(priv, idx, 0U, &cur);
 		if (ret)
@@ -3442,7 +3452,19 @@ static int nnp_netdev_open(struct net_device *ndev)
 	u32 i;
 	int ret;
 
-	if (np->is_primary_xmac || np->companion_tpid != 0U) {
+	if (np->companion_tpid != 0U && priv->comp_own_xmac) {
+		if (priv->comp_open_refs == 0U) {
+			ret = nnp_comp_xmac_open(priv);
+			if (ret)
+				return ret;
+		}
+		priv->comp_open_refs++;
+		if (np->companion_tpid == 0x0701U ||
+		    READ_ONCE(priv->comp_link_up))
+			netif_carrier_on(ndev);
+		else
+			netif_carrier_off(ndev);
+	} else if (np->is_primary_xmac || np->companion_tpid != 0U) {
 		if (priv->xmac_open_refs == 0U) {
 			ret = nnp_xmac_open(priv, priv->primary_ndev);
 			if (ret)
@@ -3521,7 +3543,10 @@ static int nnp_netdev_stop(struct net_device *ndev)
 	u32 i;
 
 	netif_stop_queue(ndev);
-	if (np->is_primary_xmac || np->companion_tpid != 0U) {
+	if (np->companion_tpid != 0U && priv->comp_own_xmac) {
+		if (priv->comp_open_refs > 0U && --priv->comp_open_refs == 0U)
+			nnp_comp_xmac_stop(priv);
+	} else if (np->is_primary_xmac || np->companion_tpid != 0U) {
 		if (np->companion_tpid == 0x0703U && ndev->phydev) {
 			phy_stop(ndev->phydev);
 			phy_disconnect(ndev->phydev);
@@ -3747,8 +3772,9 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
 	nnp_setup_netdev_features(ndev);
 	np = netdev_priv(ndev);
 	np->core = priv;
-	np->hw_port = priv->primary_hw_port;
-	np->mac_idx = (u8)priv->primary_xmac_idx;
+	np->hw_port = nnp_effective_comp_hw_port(priv);
+	np->mac_idx = priv->comp_own_xmac ? priv->comp_xmac_idx :
+					    (u8)priv->primary_xmac_idx;
 	np->is_primary_xmac = false;
 	np->companion_tpid = tpid;
 	netif_carrier_off(ndev);
@@ -3794,17 +3820,10 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
 	const char *label = "lan1";
 	struct net_device *ndev;
 
-	if (priv->is_zx279132)
+	if (!priv->companion_port)
 		return 0;
 
 	lan_np = of_parse_phandle(np, "zte,companion-lan", 0);
-	if (!lan_np &&
-	    !of_property_read_bool(np, "zte,companion-port") &&
-	    !of_property_read_bool(np, "zte,companion-miniolt") &&
-	    !of_property_read_bool(np, "zte,companion-fttr"))
-		return 0;
-
-	priv->companion_port = true;
 	if (lan_np) {
 		if (!of_property_read_string(lan_np, "label", &label) &&
 		    (!label || !label[0] || !dev_valid_name(label)))
@@ -3921,10 +3940,9 @@ static void nnp_ethtool_get_stats(struct net_device *ndev,
 		data[1] = 0ULL;
 		data[2] = READ_ONCE(priv->rx_omci_frames);
 		data[3] = 0ULL;
-	} else if (np->is_primary_xmac) {
+	} else if (np->is_primary_xmac || np->companion_tpid != 0U) {
 		void __iomem *xm = priv->nppt_base +
-			(priv->primary_xmac_idx == 0U ? NNP_XMAC0_BASE :
-							NNP_XMAC1_BASE);
+			(np->mac_idx == 0U ? NNP_XMAC0_BASE : NNP_XMAC1_BASE);
 		data[0] = readl(xm + NNP_XMAC_MMC_TX_FRAMES);
 		data[1] = readl(xm + NNP_XMAC_MMC_TX_OCTETS);
 		data[2] = readl(xm + NNP_XMAC_MMC_RX_FRAMES);
@@ -3983,8 +4001,13 @@ static int nnp_ethtool_get_link_ksettings(struct net_device *ndev,
 {
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 
-	if (np->is_primary_xmac && np->core->phylink)
-		return phylink_ethtool_ksettings_get(np->core->phylink, cmd);
+	if (np->is_primary_xmac) {
+		if (np->core->phylink)
+			return phylink_ethtool_ksettings_get(np->core->phylink,
+							     cmd);
+		if (READ_ONCE(np->core->combo_switching))
+			return -EBUSY;
+	}
 	if (ndev->phydev) {
 		phy_ethtool_ksettings_get(ndev->phydev, cmd);
 		return 0;
@@ -3997,8 +4020,13 @@ static int nnp_ethtool_set_link_ksettings(struct net_device *ndev,
 {
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 
-	if (np->is_primary_xmac && np->core->phylink)
-		return phylink_ethtool_ksettings_set(np->core->phylink, cmd);
+	if (np->is_primary_xmac) {
+		if (np->core->phylink)
+			return phylink_ethtool_ksettings_set(np->core->phylink,
+							     cmd);
+		if (READ_ONCE(np->core->combo_switching))
+			return -EBUSY;
+	}
 	if (ndev->phydev)
 		return phy_ethtool_ksettings_set(ndev->phydev, cmd);
 	return -EOPNOTSUPP;
@@ -4008,8 +4036,12 @@ static int nnp_ethtool_nway_reset(struct net_device *ndev)
 {
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 
-	if (np->is_primary_xmac && np->core->phylink)
-		return phylink_ethtool_nway_reset(np->core->phylink);
+	if (np->is_primary_xmac) {
+		if (np->core->phylink)
+			return phylink_ethtool_nway_reset(np->core->phylink);
+		if (READ_ONCE(np->core->combo_switching))
+			return -EBUSY;
+	}
 	if (ndev->phydev)
 		return phy_ethtool_nway_reset(ndev);
 	return -EOPNOTSUPP;
@@ -4024,9 +4056,13 @@ static void nnp_ethtool_get_pauseparam(struct net_device *ndev,
 	pause->rx_pause = 0;
 	pause->tx_pause = 0;
 
-	if (np->is_primary_xmac && np->core->phylink) {
-		phylink_ethtool_get_pauseparam(np->core->phylink, pause);
-		return;
+	if (np->is_primary_xmac) {
+		if (np->core->phylink) {
+			phylink_ethtool_get_pauseparam(np->core->phylink, pause);
+			return;
+		}
+		if (READ_ONCE(np->core->combo_switching))
+			return;
 	}
 	if (np->is_pon_port || np->companion_tpid != 0U || !ndev->phydev)
 		return;
@@ -4042,8 +4078,13 @@ static int nnp_ethtool_set_pauseparam(struct net_device *ndev,
 {
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 
-	if (np->is_primary_xmac && np->core->phylink)
-		return phylink_ethtool_set_pauseparam(np->core->phylink, pause);
+	if (np->is_primary_xmac) {
+		if (np->core->phylink)
+			return phylink_ethtool_set_pauseparam(np->core->phylink,
+							      pause);
+		if (READ_ONCE(np->core->combo_switching))
+			return -EBUSY;
+	}
 	if (np->is_pon_port || np->companion_tpid != 0U)
 		return -EOPNOTSUPP;
 	if (!ndev->phydev)
@@ -4747,6 +4788,59 @@ static int nnp_dbg_ab_compare_show(struct seq_file *m, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(nnp_dbg_ab_compare);
+
+static int nnp_dbg_fttr_fdb_show(struct seq_file *m, void *unused)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+	struct nnp_priv *priv = &vpriv->base;
+	unsigned long flags;
+	unsigned int i, active_cnt = 0U, hw_cnt = 0U;
+
+	(void)unused;
+	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
+	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
+		if (!vpriv->fttr_fdb[i].active ||
+		    vpriv->fttr_fdb[i].del_pending)
+			continue;
+		active_cnt++;
+		if (vpriv->fttr_fdb[i].hw_installed)
+			hw_cnt++;
+	}
+	seq_printf(m,
+		   "comp_port=%u own_xmac=%u comp_xmac=%u comp_hw_port=%u link_up=%u up_hw_req=%u up_hw_active=%u hairpin=%u onu_mask=0x%08x roam_gen=%u active=%u hw_installed=%u\n",
+		   priv->companion_port ? 1U : 0U,
+		   priv->comp_own_xmac ? 1U : 0U,
+		   priv->comp_xmac_idx,
+		   nnp_effective_comp_hw_port(priv),
+		   READ_ONCE(priv->comp_link_up) ? 1U : 0U,
+		   READ_ONCE(vpriv->fttr_up_hw_req) ? 1U : 0U,
+		   READ_ONCE(vpriv->fttr_up_hw_active) ? 1U : 0U,
+		   READ_ONCE(vpriv->fttr_hairpin_en) ? 1U : 0U,
+		   READ_ONCE(vpriv->fttr_onu_mask),
+		   READ_ONCE(vpriv->fttr_roam_gen4),
+		   active_cnt, hw_cnt);
+	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
+		unsigned long age_ms;
+
+		if (!vpriv->fttr_fdb[i].active ||
+		    vpriv->fttr_fdb[i].del_pending)
+			continue;
+		age_ms = jiffies_to_msecs(jiffies -
+					  vpriv->fttr_fdb[i].last_jiffies);
+		seq_printf(m,
+			   "slot[%3u] mac=%pM vid=%u gem=0x%04x onu=%u hw=%u dirty=%u age_ms=%lu\n",
+			   i, vpriv->fttr_fdb[i].mac,
+			   vpriv->fttr_fdb[i].vid12,
+			   vpriv->fttr_fdb[i].gem16,
+			   vpriv->fttr_fdb[i].onu_id,
+			   vpriv->fttr_fdb[i].hw_installed ? 1U : 0U,
+			   vpriv->fttr_fdb[i].dirty ? 1U : 0U,
+			   age_ms);
+	}
+	spin_unlock_irqrestore(&vpriv->fttr_fdb_lock, flags);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nnp_dbg_fttr_fdb);
 
 /* Heap-resident `ctl` parser scratch (`< 160B` stack frame!) */
 struct nnp_ctl_cmd_scratch {
@@ -5611,8 +5705,7 @@ static int nnp_fttr_up_hw_sync_locked(struct nnp_kmod_priv *vpriv)
 		return 0;
 	}
 
-	phys_port = priv->primary_hw_port ?
-		    priv->primary_hw_port : NNP_DEFAULT_PRIMARY_HW_PORT;
+	phys_port = nnp_effective_comp_hw_port(priv);
 	rc = nnp_drv_set_port_fttr_companion(drv, NNP_NNP_FTTR_UNI_PORT,
 					     true, phys_port);
 	if (rc != 0)
@@ -5798,6 +5891,52 @@ static struct attribute *nnp_fttr_attrs[] = {
 
 static const struct attribute_group nnp_fttr_attr_group = {
 	.attrs = nnp_fttr_attrs,
+};
+
+static ssize_t combo_media_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct nnp_netdev_priv *np = netdev_priv(ndev);
+	struct nnp_priv *priv = np->core;
+
+	if (!priv || !np->is_primary_xmac || !priv->combo_capable)
+		return -EOPNOTSUPP;
+	return sysfs_emit(buf, "%s\n",
+			  nnp_xmac_combo_media_name(READ_ONCE(priv->combo_media)));
+}
+
+static ssize_t combo_media_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct net_device *ndev = to_net_dev(dev);
+	struct nnp_netdev_priv *np = netdev_priv(ndev);
+	struct nnp_priv *priv = np->core;
+	u8 target;
+	int ret;
+
+	if (!priv || !np->is_primary_xmac || !priv->combo_capable)
+		return -EOPNOTSUPP;
+	if (sysfs_streq(buf, "sfp"))
+		target = NNP_COMBO_MEDIA_SFP;
+	else if (sysfs_streq(buf, "rj45"))
+		target = NNP_COMBO_MEDIA_RJ45;
+	else
+		return -EINVAL;
+
+	ret = nnp_xmac_set_combo_media(priv, target);
+	return ret ? (ssize_t)ret : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(combo_media);
+
+static struct attribute *nnp_combo_attrs[] = {
+	&dev_attr_combo_media.attr,
+	NULL,
+};
+
+static const struct attribute_group nnp_combo_attr_group = {
+	.attrs = nnp_combo_attrs,
 };
 
 static bool nnp_owns_wired_lan_netdev(const struct nnp_priv *priv,
@@ -6161,6 +6300,18 @@ static void nnp_l2_fdb_flush_port_locked(struct nnp_kmod_priv *vpriv,
 		}
 		nnp_l2_fdb_clear_slot_locked(vpriv, i);
 	}
+}
+
+void nnp_kmod_flush_port_l2_fdb(struct nnp_priv *priv, u8 hw_port)
+{
+	struct nnp_kmod_priv *vpriv;
+
+	if (!priv || hw_port == 0U)
+		return;
+	vpriv = nnp_from_base(priv);
+	mutex_lock(&priv->datapath_lock);
+	nnp_l2_fdb_flush_port_locked(vpriv, hw_port);
+	mutex_unlock(&priv->datapath_lock);
 }
 
 static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
@@ -6907,16 +7058,42 @@ static int nnp_plat_probe(struct platform_device *pdev)
 		priv->has_pon_port = true;
 	of_node_put(child_np);
 
-	if (!priv->is_zx279132 &&
-	    (of_property_read_bool(dev->of_node, "zte,companion-port") ||
-	     of_property_present(dev->of_node, "zte,companion-lan") ||
-	     of_property_read_bool(dev->of_node, "zte,companion-miniolt") ||
-	     of_property_read_bool(dev->of_node, "zte,companion-fttr")))
+	if (of_property_present(dev->of_node, "zte,companion-pcs-handle")) {
+		u32 cx = 0U, cp = 5U;
+
+		(void)of_property_read_u32(dev->of_node, "zte,companion-xmac",
+					   &cx);
+		(void)of_property_read_u32(dev->of_node,
+					   "zte,companion-hw-port", &cp);
+		if (cx > 1U || cx == priv->primary_xmac_idx ||
+		    cp < 1U || cp > 6U || cp == priv->primary_hw_port) {
+			dev_err(dev,
+				"invalid companion XMAC%u/port%u (primary XMAC%u/port%u)\n",
+				cx, cp, priv->primary_xmac_idx,
+				priv->primary_hw_port);
+			ret = -EINVAL;
+			goto err_vfree;
+		}
+		priv->comp_own_xmac = true;
+		priv->comp_xmac_idx = (u8)cx;
+		priv->comp_hw_port = (u8)cp;
 		priv->companion_port = true;
+	} else {
+		priv->comp_own_xmac = false;
+		priv->comp_xmac_idx = (u8)priv->primary_xmac_idx;
+		priv->comp_hw_port = priv->primary_hw_port;
+		if (of_property_read_bool(dev->of_node, "zte,companion-port") ||
+		    of_property_present(dev->of_node, "zte,companion-lan") ||
+		    of_property_read_bool(dev->of_node,
+					  "zte,companion-miniolt") ||
+		    of_property_read_bool(dev->of_node, "zte,companion-fttr"))
+			priv->companion_port = true;
+	}
 
 	(void)nnp_pon_resolve_hw_port(priv->primary_hw_port,
 				      &priv->pon_hw_port);
 
+	mutex_init(&priv->combo_lock);
 	mutex_init(&priv->xmac_lock);
 	mutex_init(&priv->datapath_lock);
 	mutex_init(&priv->np_ind_lock);
@@ -7121,6 +7298,11 @@ static int nnp_plat_probe(struct platform_device *pdev)
 		dev_err(dev, "nnp_xmac_probe_init failed: %d\n", ret);
 		goto err_free_ndev;
 	}
+	ret = nnp_comp_xmac_probe_init(priv);
+	if (ret) {
+		nnp_xmac_remove_cleanup(priv);
+		goto err_free_ndev;
+	}
 
 	spin_lock_init(&vpriv->rx_bp_lock);
 	priv->rx_irq = platform_get_irq_byname(pdev, "rx");
@@ -7212,6 +7394,13 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	ret = register_netdev(ndev);
 	if (ret)
 		goto err_idm_irq;
+	if (priv->combo_capable) {
+		if (sysfs_create_group(&ndev->dev.kobj,
+				       &nnp_combo_attr_group) == 0)
+			priv->combo_sysfs_created = true;
+		else
+			dev_warn(dev, "nnp: combo_media sysfs creation failed\n");
+	}
 
 	ret = nnp_register_ge_ports(priv);
 	if (ret)
@@ -7291,6 +7480,8 @@ static int nnp_plat_probe(struct platform_device *pdev)
 				    vpriv, &nnp_dbg_probe_hw_diag_fops);
 		debugfs_create_file("ab_compare", 0444, priv->dbg_dir,
 				    vpriv, &nnp_dbg_ab_compare_fops);
+		debugfs_create_file("fttr_fdb", 0444, priv->dbg_dir,
+				    vpriv, &nnp_dbg_fttr_fdb_fops);
 		debugfs_create_file("ctl", 0200, priv->dbg_dir,
 				    vpriv, &nnp_dbg_ctl_fops);
 		nnp_ctl_cdev_register_debugfs(vpriv, priv->dbg_dir);
@@ -7322,6 +7513,10 @@ static int nnp_plat_probe(struct platform_device *pdev)
 err_unreg_primary:
 	nnp_unregister_companion_ports(priv);
 	nnp_unregister_ge_ports(priv);
+	if (priv->combo_sysfs_created) {
+		sysfs_remove_group(&ndev->dev.kobj, &nnp_combo_attr_group);
+		priv->combo_sysfs_created = false;
+	}
 	unregister_netdev(ndev);
 err_idm_irq:
 	writel(0x07ffffffU, priv->nppt_base + NNP_IDM_BASE + 0x0040U);
@@ -7353,6 +7548,7 @@ err_napi:
 	}
 	napi_disable(&priv->napi);
 	netif_napi_del(&priv->napi);
+	nnp_comp_xmac_remove_cleanup(priv);
 	nnp_xmac_remove_cleanup(priv);
 err_free_ndev:
 	free_netdev(ndev);
@@ -7453,6 +7649,11 @@ static void nnp_remove(struct platform_device *pdev)
 	nnp_pon_depopulate_child(priv);
 	nnp_unregister_companion_ports(priv);
 	nnp_unregister_ge_ports(priv);
+	if (priv->combo_sysfs_created && priv->primary_ndev) {
+		sysfs_remove_group(&priv->primary_ndev->dev.kobj,
+				   &nnp_combo_attr_group);
+		priv->combo_sysfs_created = false;
+	}
 	if (priv->primary_ndev)
 		unregister_netdev(priv->primary_ndev);
 
@@ -7488,6 +7689,7 @@ static void nnp_remove(struct platform_device *pdev)
 	mutex_unlock(&priv->datapath_lock);
 
 	nnp_hw_quiesce(priv);
+	nnp_comp_xmac_remove_cleanup(priv);
 	nnp_xmac_remove_cleanup(priv);
 	if (tap)
 		free_netdev(tap);

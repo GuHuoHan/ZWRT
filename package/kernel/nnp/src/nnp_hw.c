@@ -1040,8 +1040,7 @@ static int nnp_nnp_cb_apply_spa_trailer(void *ctx, const uint8_t *spa_bytes,
 	u32 cpu_tx_pc = adapter_base;
 	u32 comp_pc = adapter_base + 8U;
 	u32 uni_in_pc = adapter_base + 14U;
-	u8 prim_port = priv->primary_hw_port ? priv->primary_hw_port :
-					       NNP_DEFAULT_PRIMARY_HW_PORT;
+	u8 comp_port = nnp_effective_comp_hw_port(priv);
 	u32 agclk, idx, pkt_idx = 0U;
 	const u8 *p = spa_bytes, *end = spa_bytes + spa_len;
 	int ret;
@@ -1266,9 +1265,9 @@ static int nnp_nnp_cb_apply_spa_trailer(void *ctx, const uint8_t *spa_bytes,
 			}
 		}
 
-		if (!nnp_spa_indirect_read(priv, prim_port, 0U, &spa_prim) &&
+		if (!nnp_spa_indirect_read(priv, comp_port, 0U, &spa_prim) &&
 		    (spa_prim & BIT(0))) {
-			u32 comp_id = (prim_port == 6U) ? 12U : 10U;
+			u32 comp_id = (comp_port == 6U) ? 12U : 10U;
 			u32 cv = 0U;
 
 			if (!nnp_spa_indirect_read(priv, comp_id, 0U, &cv)) {
@@ -2464,9 +2463,12 @@ static int nnp_post_mcode_enable(struct nnp_priv *priv)
 			(void)nnp_spa_indirect_write(priv, i, 1, val);
 		}
 		if (!nnp_spa_indirect_read(priv, i, 13, &val)) {
+			u8 comp_port = nnp_effective_comp_hw_port(priv);
+			u32 comp_sel = (comp_port == 6U) ? 12U : 10U;
+
 			val = (val & ~GENMASK(23, 0)) | 0x8008U;
 			if (priv->companion_port &&
-			    (i == priv->primary_hw_port || i == 10U))
+			    (i == comp_port || i == comp_sel))
 				val |= 6U << 6;
 			(void)nnp_spa_indirect_write(priv, i, 13, val);
 		}

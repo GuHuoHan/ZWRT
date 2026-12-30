@@ -18,6 +18,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -36,6 +37,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "nnp_loader.h"
 #include "nnp_ctl_api.h"
@@ -468,12 +470,21 @@ struct nnp_netdev_priv {
 	u16 companion_tpid; /* 0=normal, 0x0703=lan1, 0x0701=mini-olt, 0x0702=fttr0 */
 };
 
+enum nnp_combo_media {
+	NNP_COMBO_MEDIA_SFP = 0,
+	NNP_COMBO_MEDIA_RJ45 = 1,
+};
+
 /*
  * Global Strict Lock Partial Order (FG-W3-010):
- *   xmac_lock (independent phylink leaf)
- *   datapath_lock (mutex level 1) -> np_ind_lock (mutex level 2) ->
- *     { gate_lock | tx_lock | irq_lock } (atomic leaf spinlocks, never nested,
- *     ZERO sleeping / request_firmware / GFP_KERNEL inside any spinlock).
+ *   combo_lock -> rtnl_lock -> {
+ *     xmac_lock (independent phylink leaf) |
+ *     datapath_lock (mutex level 1) -> np_ind_lock (mutex level 2) ->
+ *       { gate_lock | tx_lock | irq_lock } (atomic leaf spinlocks, never nested,
+ *       ZERO sleeping / request_firmware / GFP_KERNEL inside any spinlock)
+ *   }.
+ *   Note: phylink_create() / phylink_destroy() acquire rtnl_lock internally via
+ *   sfp_bus, so callers holding combo_lock MUST release rtnl_lock around them!
  *   All request_firmware() & nnp_leg_validate_fw_relpath() execute BEFORE datapath_lock!
  */
 struct nnp_priv {
@@ -482,9 +493,20 @@ struct nnp_priv {
 	struct nnp_ge_subport ge_ports[NNP_MAX_GE_PORTS];
 	u32 ge_port_count;
 
-	/* Optional ZX279201 companion switch ports multiplexed over XMAC0 4-TPID trunk */
+	/* Optional companion ports (shared XMAC0 on 133; dedicated XMAC0+XPCS0 on 132) */
 	bool companion_port;
+	bool comp_own_xmac;
+	u8 comp_hw_port;
+	u8 comp_xmac_idx;
 	u32 xmac_open_refs;
+	u32 comp_open_refs;
+	struct phy *comp_serdes;
+	struct mdio_device *comp_xpcs_mdiodev;
+	bool comp_serdes_powered;
+	bool comp_xpcs_runtime_held;
+	bool comp_link_up;
+	struct mutex comp_xmac_lock;
+	struct delayed_work comp_link_work;
 	struct net_device *companion_lan_ndev;
 	struct phy_device *companion_lan_phydev;
 	struct device_node *companion_lan_phy_np;
@@ -492,7 +514,7 @@ struct nnp_priv {
 	struct net_device *companion_miniolt_ndev;
 	struct net_device *companion_fttr_ndev;
 
-	/* Primary XMAC0/1 + XPCS + Uni-SerDes + phylink (`lan1` on SG350H) */
+	/* Primary XMAC0/1 + XPCS + Uni-SerDes + phylink (`lan1` on SG350H, `eth0` on G100) */
 	u32 primary_xmac_idx;
 	struct phy *serdes;
 	struct mdio_device *xpcs_mdiodev;
@@ -500,14 +522,24 @@ struct nnp_priv {
 	struct phylink_config phylink_config;
 	struct phylink *phylink;
 	phy_interface_t host_interface;
+	phy_interface_t sfp_host_interface;
 	phy_interface_t serdes_interface;
 	bool serdes_powered;
 	bool serdes_rearm_needed;
 	bool sfp_optional;
+	bool xpcs_present;
 	bool xpcs_runtime_held;
 	bool primary_link_up;
 	bool xmac_tx_pause;
 	bool xmac_rx_pause;
+	bool combo_capable;
+	bool combo_switching;
+	bool combo_sysfs_created;
+	u8 combo_media;
+	struct device_node *combo_phy_np;
+	struct gpio_desc *combo_oe_gpio;
+	struct gpio_desc *combo_sel_gpio;
+	struct mutex combo_lock;
 	struct mutex xmac_lock;
 
 	void __iomem *nppt_base;
@@ -705,6 +737,20 @@ int nnp_xmac_open(struct nnp_priv *priv, struct net_device *ndev);
 void nnp_xmac_stop(struct nnp_priv *priv);
 void nnp_xmac_remove_cleanup(struct nnp_priv *priv);
 void nnp_xmac_set_enabled(struct nnp_priv *priv, bool enabled);
+const char *nnp_xmac_combo_media_name(u8 media);
+int nnp_xmac_set_combo_media(struct nnp_priv *priv, u8 target_media);
+int nnp_comp_xmac_probe_init(struct nnp_priv *priv);
+int nnp_comp_xmac_open(struct nnp_priv *priv);
+void nnp_comp_xmac_stop(struct nnp_priv *priv);
+void nnp_comp_xmac_remove_cleanup(struct nnp_priv *priv);
+
+static inline u8 nnp_effective_comp_hw_port(const struct nnp_priv *priv)
+{
+	if (priv->comp_hw_port >= 1U && priv->comp_hw_port <= 6U)
+		return priv->comp_hw_port;
+	return priv->primary_hw_port ? priv->primary_hw_port :
+				       NNP_DEFAULT_PRIMARY_HW_PORT;
+}
 
 /* nnp_hwdump.c */
 int nnp_capture_live_snapshot(struct nnp_priv *priv,
@@ -766,7 +812,8 @@ int nnp_flow_offload_roam_redirect(struct nnp_priv *priv,
 int nnp_ndo_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		      void *type_data);
 
-/* nnp_main.c shared datapath & IDM Queue 0 OMCI / EPON OAM TX */
+/* nnp_main.c / nnp_kmod.c shared datapath & IDM Queue 0 OMCI / EPON OAM TX */
+void nnp_kmod_flush_port_l2_fdb(struct nnp_priv *priv, u8 hw_port);
 netdev_tx_t nnp_netdev_xmit(struct sk_buff *skb, struct net_device *ndev);
 netdev_features_t nnp_features_check(struct sk_buff *skb,
 				      struct net_device *dev,
