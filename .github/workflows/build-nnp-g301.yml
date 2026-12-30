@@ -1,4 +1,4 @@
-name: Build G301 firmware (nnp)
+name: Build G301 FTTR diagnostic (minimal)
 
 on:
   push:
@@ -63,44 +63,9 @@ jobs:
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279132=y
           CONFIG_TARGET_zte_zx279132_DEVICE_zte_g301=y
-          CONFIG_PACKAGE_luci-app-zte-pon=y
-          CONFIG_PACKAGE_luci-app-zte-sqm=y
-          CONFIG_PACKAGE_luci-app-zte-iptv=y
-          CONFIG_PACKAGE_zte-iptv-omcproxy=y
-          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-app-zte-fttr=y
           CONFIG_PACKAGE_zte-fttrd=y
-          CONFIG_PACKAGE_luci-app-zte-ops=y
-          CONFIG_PACKAGE_luci-app-zte-audit=y
-          CONFIG_PACKAGE_luci-app-zte-ip6-mtu=y
-          CONFIG_PACKAGE_luci-app-zte-oc=y
-          CONFIG_PACKAGE_zte-pon-tools=y
-          CONFIG_PACKAGE_npu-qos=y
-          CONFIG_PACKAGE_sqm-npu-policy=y
-          CONFIG_PACKAGE_luci-app-tailscale-community=y
-          CONFIG_PACKAGE_luci-app-zerotier=y
-          CONFIG_PACKAGE_luci-proto-wireguard=y
-          CONFIG_PACKAGE_luci-app-openclash=y
-          CONFIG_PACKAGE_luci-app-passwall=y
-          CONFIG_PACKAGE_zmeshd=y
-          CONFIG_PACKAGE_zmesh-ctl=y
-          CONFIG_PACKAGE_luci-app-zmesh=y
-          CONFIG_PACKAGE_zmesh-agent=y
-          CONFIG_PACKAGE_zmesh-backhaul=y
-          CONFIG_PACKAGE_prplmesh=y
-          CONFIG_PACKAGE_prplmesh-helper=y
-          CONFIG_PACKAGE_luci-app-upnp=y
-          CONFIG_PACKAGE_luci-app-adguardhome=y
-          CONFIG_PACKAGE_luci-app-wol=y
-          CONFIG_PACKAGE_vlmcsd=y
-          CONFIG_PACKAGE_luci-app-vlmcsd=y
-          CONFIG_PACKAGE_luci-app-watchcat=y
-          CONFIG_PACKAGE_luci-app-autoreboot=y
-          CONFIG_PACKAGE_luci-app-usteer=y
-          CONFIG_PACKAGE_luci-app-mosquitto=y
-          CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_mcfast=y
           CFG
           sed -i 's/^          //' .config
           cp .config .config.requested
@@ -126,7 +91,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g301-nnp-fttr-test-${{ github.run_id }}
+          name: g301-fttr-diag-${{ github.run_id }}
           path: |
             bin/targets/zte/zx279132/*sysupgrade*
             bin/targets/zte/zx279132/*initramfs*
