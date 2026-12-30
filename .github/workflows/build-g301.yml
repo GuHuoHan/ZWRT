@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   DEVICE: zte_g301
@@ -93,6 +93,7 @@ jobs:
           CONFIG_PACKAGE_luci-app-mosquitto=y
           CFG
           sed -i 's/^          //' .config
+          cp .config .config.requested
           make defconfig
 
       - name: Download sources
@@ -114,3 +115,43 @@ jobs:
             bin/targets/zte/zx279133/*sysupgrade*
             bin/targets/zte/zx279133/*initramfs*
           if-no-files-found: error
+
+      - name: Generate release notes
+        run: |
+          {
+            printf '## ZWRT G301 固件\n\n'
+            printf -- '- 设备：ZTE G301（target: zte/zx279133）\n'
+            printf -- '- 构建分支：%s\n' '${{ github.ref_name }}'
+            printf -- '- 提交：%s\n' '${{ github.sha }}'
+            printf -- '- 运行编号：#${{ github.run_number }}（${{ github.run_id }}）\n'
+            printf -- '- 构建时间：%s\n' "$(date -u +'%Y-%m-%d %H:%M UTC')"
+            printf '\n### 已包含插件与组件（构建配置显式启用）\n\n'
+            printf '| 包名 | 类型 |\n| --- | --- |\n'
+            grep '^CONFIG_PACKAGE_.*=y$' .config.requested | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort | while read -r pkg; do
+              case "$pkg" in
+                luci-app-*) kind='LuCI 插件' ;;
+                luci-proto-*) kind='LuCI 协议' ;;
+                *) kind='核心组件/服务' ;;
+              esac
+              printf '| %s | %s |\n' "$pkg" "$kind"
+            done
+            printf '\n### 最终配置启用的 LuCI 应用（含依赖自动引入）\n\n'
+            grep '^CONFIG_PACKAGE_luci-app-.*=y$' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort | while read -r pkg; do
+              printf -- '- %s\n' "$pkg"
+            done
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ZWRT-G301-${{ github.run_id }}
+          name: ZWRT G301 #${{ github.run_number }} (${{ github.ref_name }})
+          body_path: release-notes.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            bin/targets/zte/zx279133/*sysupgrade*
+            bin/targets/zte/zx279133/*initramfs*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
