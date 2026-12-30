@@ -12,7 +12,10 @@ define Device/zte_g7615a-nowifi
   DEVICE_VARIANT := NoWiFi
   DEVICE_DTS := zx279132-zte-g7615a-nowifi
   DEVICE_PACKAGES += \
-	kmod-leds-zx279133-sr
+	kmod-zte-zx279132-fpga \
+	kmod-leds-zx279133-sr \
+	zte-fttrd \
+	luci-app-zte-fttr
   SUPPORTED_DEVICES := zte,g7615a zte,zxhn-g7615a
 endef
 TARGET_DEVICES += zte_g7615a-nowifi

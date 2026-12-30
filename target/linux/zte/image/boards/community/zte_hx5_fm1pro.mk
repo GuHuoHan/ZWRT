@@ -35,12 +35,15 @@ define Device/zte_hx5_fm1pro
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	kmod-zte-nnp-wed \
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
+	zte-fttrd \
+	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
   # The board reports "zte,hx5-fm1pro" (own compatible first, like
   # cmdc,hx5-9salite). BOARD_NAME is overridden to "zte_hx5-fm1pro" so

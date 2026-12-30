@@ -17,12 +17,15 @@ define Device/cmdc_hx5-fm1pro
   DEVICE_MODEL := HX5-FM1Pro
   DEVICE_DTS := zx279132-cmdc-hx5-fm1pro
   DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	kmod-zte-nnp-wed \
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
+	zte-fttrd \
+	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := cmdc,hx5-fm1pro
 endef

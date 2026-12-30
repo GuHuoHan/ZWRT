@@ -15,6 +15,10 @@ define Device/zte_hx5_fm1pro-nowifi
   KERNEL_SIZE := 40960k
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+  DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
+	zte-fttrd \
+	luci-app-zte-fttr
   SUPPORTED_DEVICES := zte,hx5-fm1pro
 endef
 TARGET_DEVICES += zte_hx5_fm1pro-nowifi

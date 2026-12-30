@@ -118,12 +118,15 @@ define Device/zte_g7615
   DEVICE_MODEL := ZXHN G7615
   DEVICE_DTS := zx279132-zte-g7615
   DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	kmod-zte-nnp-wed \
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
+	zte-fttrd \
+	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
   # Keep zte,g7615-cmcc and zte,hx5-fm1pro OUT of SUPPORTED_DEVICES: third-party
   # stock-partition builds (CI_UBIPART=kernel2 under OEM U-Boot 2016.01) use
@@ -141,6 +144,10 @@ define Device/zte_g7615-nowifi
   DEVICE_MODEL := ZXHN G7615
   DEVICE_VARIANT := NoWiFi
   DEVICE_DTS := zx279132-zte-g7615-nowifi
+  DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
+	zte-fttrd \
+	luci-app-zte-fttr
   SUPPORTED_DEVICES += zte,g7615 zte,g7615-cu zte,g7615-ct
 endef
 TARGET_DEVICES += zte_g7615-nowifi

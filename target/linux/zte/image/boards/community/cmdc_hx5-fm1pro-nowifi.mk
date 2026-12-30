@@ -11,6 +11,10 @@ define Device/cmdc_hx5-fm1pro-nowifi
   DEVICE_MODEL := HX5-FM1Pro
   DEVICE_VARIANT := NoWiFi
   DEVICE_DTS := zx279132-cmdc-hx5-fm1pro-nowifi
+  DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
+	zte-fttrd \
+	luci-app-zte-fttr
   SUPPORTED_DEVICES := cmdc,hx5-fm1pro
 endef
 TARGET_DEVICES += cmdc_hx5-fm1pro-nowifi

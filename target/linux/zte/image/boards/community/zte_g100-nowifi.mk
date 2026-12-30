@@ -18,7 +18,10 @@ define Device/zte_g100-nowifi
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
 	kmod-leds-zx279133-sr \
+	zte-fttrd \
+	luci-app-zte-fttr \
 	luci-app-sfp \
 	luci-i18n-sfp-zh-cn
   SUPPORTED_DEVICES := zte,g100 zte,zxhn-g100

@@ -121,7 +121,12 @@ discover_direct_ports() {
 	fi
 	if [ -e "$NPPT_DT/zte,companion-fttr" ]; then
 		ports="$(add_unique_port "$ports" "fttr0")"
-		nppt_name=""
+		# Single-XMAC ZX279133 boards (including G7611V2 without companion-lan)
+		# use &nppt as the internal companion trunk, so clear nppt_name.
+		# Dual-XMAC ZX279132 boards declare zte,companion-pcs-handle for the
+		# dedicated internal XMAC0 FPGA link while &nppt (XMAC1: lan1 / G100 eth0)
+		# remains the external user port and must stay in br-lan / wan.
+		[ -e "$NPPT_DT/zte,companion-pcs-handle" ] || nppt_name=""
 	fi
 
 	# Keep natural lan1..lan4 ordering when XMAC (&nppt) itself is labeled lan1.

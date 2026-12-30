@@ -16,6 +16,7 @@ define Device/zte_g7615a
   DEVICE_MODEL := ZXHN G7615A
   DEVICE_DTS := zx279132-zte-g7615a
   DEVICE_PACKAGES += \
+	kmod-zte-zx279132-fpga \
 	kmod-leds-zx279133-sr \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
@@ -23,6 +24,8 @@ define Device/zte_g7615a
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
+	zte-fttrd \
+	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := zte,g7615a zte,zxhn-g7615a
 endef
