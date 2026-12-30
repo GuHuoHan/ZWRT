@@ -1,12 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Apply configured SFP/SFP+ link speed for verified SFP-capable interfaces.
+# Apply configured Combo media (sfp/rj45) and SFP/SFP+ link speed for verified interfaces.
 
 is_sfp_iface() {
 	local ifname="$1"
 	local dev_of lbl
 	[ -n "$ifname" ] || return 1
 	[ -d "/sys/class/net/$ifname" ] || return 1
+	[ -f "/sys/class/net/$ifname/combo_media" ] && return 0
 	[ -e "/sys/class/net/$ifname/of_node/sfp" ] && return 0
 
 	dev_of="/sys/class/net/$ifname/device/of_node"
@@ -20,23 +21,17 @@ is_sfp_iface() {
 	return 1
 }
 
-apply_one() {
+has_dt_sfp_bus() {
+	local ifname="$1"
+	[ -e "/sys/class/net/$ifname/of_node/sfp" ] && return 0
+	[ -e "/sys/class/net/$ifname/device/of_node/sfp" ] && return 0
+	return 1
+}
+
+apply_sfp_speed() {
 	local ifname="$1"
 	local mode="$2"
-	local et_out
-
-	case "$ifname" in
-		*[!A-Za-z0-9_-]*|"") return 2 ;;
-	esac
-
-	is_sfp_iface "$ifname" || return 2
-
-	if [ -z "$mode" ]; then
-		mode="$(uci -q get "sfp.${ifname}.mode")"
-		[ -n "$mode" ] || mode="auto"
-	fi
-
-	et_out="$(ethtool "$ifname" 2>/dev/null)" || return 1
+	local et_out="$3"
 
 	case "$mode" in
 		auto)
@@ -74,15 +69,111 @@ apply_one() {
 	esac
 }
 
+apply_one_inner() {
+	local ifname="$1"
+	local mode="$2"
+	local media="$3"
+	local is_boot="$4"
+	local combo_file="/sys/class/net/$ifname/combo_media"
+	local cur_media=""
+	local et_out rc
+
+	if [ -f "$combo_file" ]; then
+		if [ -z "$media" ]; then
+			media="$(uci -q get "sfp.${ifname}.media")"
+		fi
+		cur_media="$(tr -d ' \t\r\n' < "$combo_file" 2>/dev/null)"
+		if [ -n "$media" ]; then
+			case "$media" in
+				sfp|rj45) ;;
+				*) return 2 ;;
+			esac
+			if [ "$cur_media" != "$media" ]; then
+				printf '%s' "$media" > "$combo_file" 2>/dev/null || return 1
+				cur_media="$(tr -d ' \t\r\n' < "$combo_file" 2>/dev/null)"
+				[ "$cur_media" = "$media" ] || return 1
+			fi
+		fi
+
+		if [ "$mode" = "-" ]; then
+			return 0
+		fi
+
+		# In 2.5G RJ45 copper mode, never disable RTL8221B autonegotiation.
+		if [ "$cur_media" = "rj45" ]; then
+			et_out="$(ethtool "$ifname" 2>/dev/null)" || return 0
+			if printf '%s\n' "$et_out" | grep -q 'Auto-negotiation: No'; then
+				ethtool -s "$ifname" autoneg on >/dev/null 2>&1 || true
+			fi
+			return 0
+		fi
+	elif [ -n "$media" ]; then
+		return 2
+	fi
+
+	[ "$mode" = "-" ] && return 0
+
+	if [ -z "$mode" ]; then
+		mode="$(uci -q get "sfp.${ifname}.mode")"
+		[ -n "$mode" ] || mode="auto"
+	fi
+
+	# On sff,sfp sockets (e.g. G100), phylink rejects ethtool -s with -EINVAL
+	# while no transceiver is inserted (pl->sfp_interfaces is empty).
+	if has_dt_sfp_bus "$ifname" && ! ethtool -m "$ifname" raw on >/dev/null 2>&1; then
+		case "$mode" in
+			auto|10000|2500|1000_an|1000_noan) return 0 ;;
+			*) return 2 ;;
+		esac
+	fi
+
+	et_out="$(ethtool "$ifname" 2>/dev/null)" || return 1
+
+	apply_sfp_speed "$ifname" "$mode" "$et_out"
+	rc=$?
+	if [ "$rc" -ne 0 ] && [ "$is_boot" = "1" ] && [ "$mode" != "auto" ]; then
+		apply_sfp_speed "$ifname" "auto" "$et_out"
+		rc=$?
+	fi
+	return "$rc"
+}
+
+apply_one() {
+	local ifname="$1"
+	local mode="$2"
+	local media="$3"
+	local is_boot="${4:-0}"
+	local lock_file rc
+
+	case "$ifname" in
+		*[!A-Za-z0-9_-]*|"") return 2 ;;
+	esac
+
+	is_sfp_iface "$ifname" || return 2
+
+	if command -v flock >/dev/null 2>&1; then
+		mkdir -p /tmp/lock
+		lock_file="/tmp/lock/sfp-apply.${ifname}.lock"
+		(
+			flock -w 10 9 || exit 1
+			apply_one_inner "$ifname" "$mode" "$media" "$is_boot"
+		) 9>"$lock_file"
+		rc=$?
+		return "$rc"
+	fi
+
+	apply_one_inner "$ifname" "$mode" "$media" "$is_boot"
+}
+
 if [ "$1" = "--all" ]; then
 	for p in /sys/class/net/*; do
 		[ -d "$p" ] || continue
 		ifname="${p##*/}"
 		is_sfp_iface "$ifname" || continue
-		apply_one "$ifname" "" >/dev/null 2>&1 || true
+		apply_one "$ifname" "" "" "1" >/dev/null 2>&1 || true
 	done
 	exit 0
 fi
 
 [ -n "$1" ] || exit 2
-apply_one "$1" "$2"
+apply_one "$1" "$2" "$3" "0"

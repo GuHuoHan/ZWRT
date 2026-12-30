@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Native rpcd/ucode backend for luci-app-sfp (SFP/SFP+ diagnostics & speed control).
+// Native rpcd/ucode backend for luci-app-sfp (SFP/SFP+ diagnostics, speed & Combo 2.5G/SFP+ media control).
 'use strict';
 
 import { access, glob, popen, readfile } from 'fs';
 import { cursor } from 'uci';
 
 const VALID_MODES = [ 'auto', '10000', '2500', '1000_an', '1000_noan' ];
+const VALID_MEDIA = [ 'sfp', 'rj45' ];
 const APPLY_BIN = '/usr/libexec/sfp-apply';
 
 const CONNECTOR_MAP = {
@@ -60,6 +61,17 @@ function isValidIfname(name) {
 	return type(name) == 'string' && match(name, /^[A-Za-z0-9_-]{1,15}$/) != null;
 }
 
+function normalizeMedia(val) {
+	return (type(val) == 'string' && index(VALID_MEDIA, val) >= 0) ? val : 'sfp';
+}
+
+function readComboMedia(path) {
+	let v = readTrim(path);
+	if (v != null && index(VALID_MEDIA, v) >= 0)
+		return v;
+	return null;
+}
+
 function asciiField(raw, start, len) {
 	if (!raw || length(raw) < start + len)
 		return '';
@@ -100,16 +112,21 @@ function discoverSfpPorts() {
 		if (!isValidIfname(ifname))
 			continue;
 
-		let directSfp = access(d + '/of_node/sfp');
+		let comboCapable = !!access(d + '/combo_media');
+		let directSfp = !!access(d + '/of_node/sfp');
 		let devOf = d + '/device/of_node';
-		let devHasSfp = access(devOf + '/sfp');
-		let devHasOpt = access(devOf + '/zte,sfp-optional');
+		let devHasSfp = !!access(devOf + '/sfp');
+		let devHasOpt = !!access(devOf + '/zte,sfp-optional');
 
 		let matched = false;
 		let hasSfpBus = false;
 		let hasSfpOpt = false;
 
-		if (directSfp) {
+		if (comboCapable) {
+			matched = true;
+			hasSfpBus = directSfp || devHasSfp;
+			hasSfpOpt = devHasOpt;
+		} else if (directSfp) {
 			matched = true;
 			hasSfpBus = true;
 		} else if (devHasSfp || devHasOpt) {
@@ -117,13 +134,13 @@ function discoverSfpPorts() {
 			if (lbl && length(lbl) > 0) {
 				if (lbl == ifname) {
 					matched = true;
-					hasSfpBus = !!devHasSfp;
-					hasSfpOpt = !!devHasOpt;
+					hasSfpBus = devHasSfp;
+					hasSfpOpt = devHasOpt;
 				}
 			} else if (!access(d + '/phydev')) {
 				matched = true;
-				hasSfpBus = !!devHasSfp;
-				hasSfpOpt = !!devHasOpt;
+				hasSfpBus = devHasSfp;
+				hasSfpOpt = devHasOpt;
 			}
 		}
 
@@ -132,6 +149,7 @@ function discoverSfpPorts() {
 
 		ports[length(ports)] = {
 			ifname: ifname,
+			combo_capable: comboCapable,
 			has_sfp_bus: hasSfpBus,
 			has_sfp_opt: hasSfpOpt
 		};
@@ -170,7 +188,7 @@ function readDebugState(sfpDev) {
 		return null;
 
 	let st = {};
-	for (let line in split(raw, /\n/)) {
+	for (let line in split(raw, '\n')) {
 		let idx = index(line, ':');
 		if (idx <= 0)
 			continue;
@@ -235,6 +253,8 @@ function readHwmonDdm(sfpDev) {
 }
 
 function readRawEeprom(ifname, allowAt24) {
+	if (!isValidIfname(ifname))
+		return null;
 	let raw = '';
 	let p = popen('ethtool -m ' + ifname + ' raw on 2>/dev/null', 'r');
 	if (p) {
@@ -332,6 +352,7 @@ function parseEeprom(raw) {
 		reach: join(', ', reach),
 		vendor_name: asciiField(raw, 20, 16),
 		vendor_oui: sprintf('%02X:%02X:%02X', ord(raw, 37), ord(raw, 38), ord(raw, 39)),
+		vendor_oui_valid: (ord(raw, 37) | ord(raw, 38) | ord(raw, 39)) != 0,
 		vendor_pn: asciiField(raw, 40, 16),
 		vendor_rev: asciiField(raw, 56, 4),
 		vendor_sn: asciiField(raw, 68, 16),
@@ -341,6 +362,7 @@ function parseEeprom(raw) {
 	};
 }
 
+// Pure POSIX ERE (character classes only for musl regcomp compatibility).
 function parseEthtool(ifname) {
 	let out = {
 		supported_modes: [],
@@ -352,6 +374,9 @@ function parseEthtool(ifname) {
 		link_detected: false
 	};
 
+	if (!isValidIfname(ifname))
+		return out;
+
 	let p = popen('ethtool ' + ifname + ' 2>/dev/null', 'r');
 	if (!p)
 		return out;
@@ -359,35 +384,35 @@ function parseEthtool(ifname) {
 	p.close();
 
 	let section = '';
-	for (let line in split(text, /\n/)) {
+	for (let line in split(text, '\n')) {
 		let m;
-		if ((m = match(line, /^\s*Supported link modes:\s*(.*)$/)) != null) {
+		if ((m = match(line, /^[ \t]*Supported link modes:[ \t]*(.*)$/)) != null) {
 			section = 'supported';
-			for (let tok in split(trim(m[1]), /\s+/))
+			for (let tok in split(trim(m[1]), /[ \t]+/))
 				if (tok != '' && tok != 'Not' && tok != 'reported')
 					push(out.supported_modes, tok);
-		} else if ((m = match(line, /^\s*Advertised link modes:\s*(.*)$/)) != null) {
+		} else if ((m = match(line, /^[ \t]*Advertised link modes:[ \t]*(.*)$/)) != null) {
 			section = 'advertised';
-			for (let tok in split(trim(m[1]), /\s+/))
+			for (let tok in split(trim(m[1]), /[ \t]+/))
 				if (tok != '' && tok != 'Not' && tok != 'reported')
 					push(out.advertised_modes, tok);
-		} else if (match(line, /^\s*[A-Za-z][^:]*:/) != null) {
+		} else if (match(line, /^[ \t]*[A-Za-z][^:]*:/) != null) {
 			section = '';
-			if ((m = match(line, /^\s*Speed:\s*(.+)$/)) != null)
+			if ((m = match(line, /^[ \t]*Speed:[ \t]*(.+)$/)) != null)
 				out.speed = trim(m[1]);
-			else if ((m = match(line, /^\s*Duplex:\s*(.+)$/)) != null)
+			else if ((m = match(line, /^[ \t]*Duplex:[ \t]*(.+)$/)) != null)
 				out.duplex = trim(m[1]);
-			else if ((m = match(line, /^\s*Auto-negotiation:\s*(.+)$/)) != null)
+			else if ((m = match(line, /^[ \t]*Auto-negotiation:[ \t]*(.+)$/)) != null)
 				out.autoneg = trim(m[1]);
-			else if ((m = match(line, /^\s*Supports auto-negotiation:\s*(.+)$/)) != null)
+			else if ((m = match(line, /^[ \t]*Supports auto-negotiation:[ \t]*(.+)$/)) != null)
 				out.supports_autoneg = trim(m[1]) == 'Yes';
-			else if ((m = match(line, /^\s*Link detected:\s*(.+)$/)) != null)
+			else if ((m = match(line, /^[ \t]*Link detected:[ \t]*(.+)$/)) != null)
 				out.link_detected = trim(m[1]) == 'yes';
 		} else if (section == 'supported' || section == 'advertised') {
 			let trimmed = trim(line);
 			if (trimmed != '') {
 				let target = section == 'supported' ? out.supported_modes : out.advertised_modes;
-				for (let tok in split(trimmed, /\s+/))
+				for (let tok in split(trimmed, /[ \t]+/))
 					if (tok != '' && tok != 'Not' && tok != 'reported')
 						push(target, tok);
 			}
@@ -423,43 +448,90 @@ function computeAllowedModes(et, hasModule) {
 	return modes;
 }
 
+function findTargetPort(ifname) {
+	let discovered = discoverSfpPorts();
+	for (let p in discovered) {
+		if (p.ifname == ifname)
+			return p;
+	}
+	return null;
+}
+
 const methods = {
 	status: {
 		call: function() {
 			let discovered = discoverSfpPorts();
-			let sfpDev = findSfpPlatformDev();
-			let dbgState = sfpDev ? readDebugState(sfpDev) : readDebugState(null);
-			let hwmonDdm = readHwmonDdm(sfpDev);
+			let needSfpDiag = false;
+			for (let p in discovered) {
+				let act = p.combo_capable
+					? (readComboMedia('/sys/class/net/' + p.ifname + '/combo_media') || 'sfp')
+					: 'sfp';
+				if (act == 'sfp' && p.has_sfp_bus) {
+					needSfpDiag = true;
+					break;
+				}
+			}
+
+			let sfpDev = needSfpDiag ? findSfpPlatformDev() : null;
+			let dbgState = needSfpDiag ? readDebugState(sfpDev) : null;
+			let hwmonDdm = needSfpDiag ? readHwmonDdm(sfpDev) : null;
 			let cur = cursor();
 			let ports = [];
+			let anyCombo = false;
 
 			for (let p in discovered) {
 				let ifname = p.ifname;
 				let netBase = '/sys/class/net/' + ifname;
-				let et = parseEthtool(ifname);
-				let raw = readRawEeprom(ifname, p.has_sfp_opt && !p.has_sfp_bus);
-				let eeprom = parseEeprom(raw);
-				let ddm = p.has_sfp_bus ? hwmonDdm : null;
-				if (!ddm && eeprom && eeprom._a2_ddm)
-					ddm = eeprom._a2_ddm;
-				if (eeprom)
-					delete eeprom._a2_ddm;
+				let comboCapable = !!p.combo_capable;
+				if (comboCapable)
+					anyCombo = true;
 
-				let st = p.has_sfp_bus ? dbgState : null;
-				let present = eeprom != null || (st != null && st.moddef0 == 1);
+				let activeMedia = comboCapable
+					? (readComboMedia(netBase + '/combo_media') || 'sfp')
+					: 'sfp';
+				let cfgMedia = comboCapable
+					? normalizeMedia(cur.get('sfp', ifname, 'media') || activeMedia)
+					: 'sfp';
 				let cfgMode = cur.get('sfp', ifname, 'mode') || 'auto';
-				if (!(cfgMode in VALID_MODES))
+				if (index(VALID_MODES, cfgMode) < 0)
 					cfgMode = 'auto';
+
+				let et = parseEthtool(ifname);
+				let eeprom = null;
+				let ddm = null;
+				let st = null;
+				let present = false;
+				let allowedModes = [ 'auto' ];
+				let sfpAllowedModes = [ 'auto', '10000', '2500', '1000_an', '1000_noan' ];
+
+				if (activeMedia == 'sfp') {
+					let raw = readRawEeprom(ifname, p.has_sfp_opt && !p.has_sfp_bus);
+					eeprom = parseEeprom(raw);
+					ddm = p.has_sfp_bus ? hwmonDdm : null;
+					if (!ddm && eeprom && eeprom._a2_ddm)
+						ddm = eeprom._a2_ddm;
+					if (eeprom)
+						delete eeprom._a2_ddm;
+
+					st = p.has_sfp_bus ? dbgState : null;
+					present = eeprom != null || (st != null && st.moddef0 == 1);
+					allowedModes = computeAllowedModes(et, present);
+					sfpAllowedModes = allowedModes;
+				}
 
 				push(ports, {
 					ifname: ifname,
+					combo_capable: comboCapable,
+					active_media: activeMedia,
+					configured_media: cfgMedia,
 					operstate: readTrim(netBase + '/operstate') || 'unknown',
 					carrier: readInt(netBase + '/carrier') == 1,
 					sys_speed: readInt(netBase + '/speed'),
 					sys_duplex: readTrim(netBase + '/duplex'),
 					present: present,
 					configured_mode: cfgMode,
-					allowed_modes: computeAllowedModes(et, present),
+					allowed_modes: allowedModes,
+					sfp_allowed_modes: sfpAllowedModes,
 					ethtool: et,
 					sfp_state: st,
 					eeprom: eeprom,
@@ -469,6 +541,7 @@ const methods = {
 
 			return {
 				supported: length(ports) > 0,
+				has_combo_ports: anyCombo,
 				ports: ports
 			};
 		}
@@ -483,24 +556,23 @@ const methods = {
 			let ifname = req.args.ifname;
 			let mode = req.args.mode;
 
-			if (!isValidIfname(ifname) || !(mode in VALID_MODES))
+			if (!isValidIfname(ifname) || index(VALID_MODES, mode) < 0)
 				return { ok: false, error: 'Invalid interface or speed mode' };
 
-			let discovered = discoverSfpPorts();
-			let target = null;
-			for (let p in discovered) {
-				if (p.ifname == ifname) {
-					target = p;
-					break;
-				}
-			}
+			let target = findTargetPort(ifname);
 			if (!target)
 				return { ok: false, error: 'Interface does not have SFP support' };
+
+			if (target.combo_capable) {
+				let act = readComboMedia('/sys/class/net/' + ifname + '/combo_media') || 'sfp';
+				if (act == 'rj45')
+					return { ok: false, error: 'Port is currently in 2.5G RJ45 mode; switch to 10G SFP+ mode first' };
+			}
 
 			let et = parseEthtool(ifname);
 			let raw = readRawEeprom(ifname, target.has_sfp_opt && !target.has_sfp_bus);
 			let allowed = computeAllowedModes(et, parseEeprom(raw) != null);
-			if (!(mode in allowed))
+			if (index(allowed, mode) < 0)
 				return { ok: false, error: 'Selected speed mode is not supported by current SFP module' };
 
 			let cur = cursor();
@@ -513,6 +585,80 @@ const methods = {
 				return { ok: false, ifname: ifname, mode: mode, rc: rc, error: 'Failed to apply speed via ethtool (exit ' + rc + ')' };
 
 			return { ok: true, ifname: ifname, mode: mode };
+		}
+	},
+
+	set_media: {
+		args: {
+			ifname: 'string',
+			media: 'string',
+			mode: 'string'
+		},
+		call: function(req) {
+			let ifname = req.args.ifname;
+			let media = req.args.media;
+			let reqMode = req.args.mode;
+			let hasReqMode = type(reqMode) == 'string' && length(reqMode) > 0;
+
+			if (!isValidIfname(ifname) || index(VALID_MEDIA, media) < 0)
+				return { ok: false, error: 'Invalid interface or media type' };
+			if (hasReqMode && media == 'sfp' && index(VALID_MODES, reqMode) < 0)
+				return { ok: false, error: 'Invalid SFP speed mode' };
+
+			let target = findTargetPort(ifname);
+			if (!target || !target.combo_capable)
+				return { ok: false, error: 'Interface does not support combo media switching' };
+
+			let cur = cursor();
+
+			if (media == 'rj45') {
+				let rc = system([ APPLY_BIN, ifname, '', 'rj45' ]);
+				if (rc != 0)
+					return { ok: false, ifname: ifname, media: media, rc: rc, error: 'Failed to switch port media to 2.5G RJ45 (exit ' + rc + ')' };
+
+				cur.set('sfp', ifname, 'port');
+				cur.set('sfp', ifname, 'media', 'rj45');
+				cur.commit('sfp');
+				return { ok: true, ifname: ifname, media: 'rj45' };
+			}
+
+			// Target media is 'sfp': switch hardware mux & phylink first so module
+			// capabilities are live before validating or applying optical speed.
+			let mrc = system([ APPLY_BIN, ifname, '-', 'sfp' ]);
+			if (mrc != 0)
+				return { ok: false, ifname: ifname, media: 'sfp', rc: mrc, error: 'Failed to switch port media to 10G SFP+ (exit ' + mrc + ')' };
+
+			let savedMode = cur.get('sfp', ifname, 'mode') || 'auto';
+			if (index(VALID_MODES, savedMode) < 0)
+				savedMode = 'auto';
+			let effMode = hasReqMode ? reqMode : savedMode;
+
+			let et = parseEthtool(ifname);
+			let raw = readRawEeprom(ifname, target.has_sfp_opt && !target.has_sfp_bus);
+			let hasMod = parseEeprom(raw) != null;
+			let allowed = computeAllowedModes(et, hasMod);
+
+			if (hasMod && index(allowed, effMode) < 0) {
+				cur.set('sfp', ifname, 'port');
+				cur.set('sfp', ifname, 'media', 'sfp');
+				cur.commit('sfp');
+				system([ APPLY_BIN, ifname, 'auto', 'sfp' ]);
+				if (hasReqMode)
+					return { ok: false, ifname: ifname, media: 'sfp', error: 'Switched to 10G SFP+, but selected speed mode is not supported by the inserted module' };
+				effMode = 'auto';
+			}
+
+			cur.set('sfp', ifname, 'port');
+			cur.set('sfp', ifname, 'media', 'sfp');
+			if (hasReqMode)
+				cur.set('sfp', ifname, 'mode', effMode);
+			cur.commit('sfp');
+
+			let src = system([ APPLY_BIN, ifname, effMode, 'sfp' ]);
+			if (src != 0)
+				return { ok: false, ifname: ifname, media: 'sfp', mode: effMode, rc: src, error: 'Switched to 10G SFP+, but failed to apply speed (exit ' + src + ')' };
+
+			return { ok: true, ifname: ifname, media: 'sfp', mode: effMode };
 		}
 	}
 };
