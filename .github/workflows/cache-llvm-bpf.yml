@@ -31,10 +31,14 @@ jobs:
         run: |
           make defconfig
           make -j$(nproc) tools/llvm-bpf/compile
-          DIR=staging_dir/host/llvm-bpf-21.1.6.linux-x86_64
+          find staging_dir/host -maxdepth 1 -name 'llvm-bpf*' -ls
+          DIR=$(readlink -f staging_dir/host/llvm-bpf)
+          echo "resolved LLVM dir: $DIR"
           ls -la "$DIR"
           echo "version: $(cat "$DIR/.llvm-version")"
-          tar --zstd -cf llvm-bpf-21.1.6-linux-x86_64.tar.zst "$DIR" --transform 's,^staging_dir/host/llvm-bpf-21.1.6.linux-x86_64,llvm-bpf,'
+          tar --zstd -cf llvm-bpf-21.1.6-linux-x86_64.tar.zst \
+              -C staging_dir/host "$(basename "$DIR")" \
+              --transform "s,^$(basename "$DIR"),llvm-bpf,"
           ls -lh llvm-bpf-21.1.6-linux-x86_64.tar.zst
 
       - name: Upload LLVM archive
