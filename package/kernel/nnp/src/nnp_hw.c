@@ -1729,6 +1729,26 @@ static int nnp_ssch_ind_write(struct nnp_priv *priv, u8 ram, u8 idx, u32 val)
 	return ret;
 }
 
+static int nnp_usch_ind_read_locked(struct nnp_priv *priv, u8 ram,
+				    u16 index, u32 *out_val)
+{
+	u32 cmd, st;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_USCH_IND_DONE,
+					st, st & BIT(0), 1, 1000);
+	if (ret)
+		return ret;
+	cmd = (readl(priv->nppt_base + NNP_USCH_IND_CMD) & ~0xffc001ffU) |
+	      BIT(27) | ((u32)(ram & 0xfU) << 22) | (index & 0x1ffU);
+	writel(cmd, priv->nppt_base + NNP_USCH_IND_CMD);
+	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_USCH_IND_DONE,
+					st, st & BIT(0), 1, 1000);
+	if (!ret && out_val)
+		*out_val = readl(priv->nppt_base + NNP_USCH_IND_DATA);
+	return ret;
+}
+
 static int nnp_usch_ind_write_locked(struct nnp_priv *priv, u8 ram,
 				      u16 index, u32 val)
 {
@@ -1858,6 +1878,17 @@ out_gate:
 	       0x4eU, priv->nppt_base + NNP_USCH_CFG);
 
 	/* UOPC default 160-cell (17-FIFO) cold-reset allocation */
+	if (!priv->uopc_saved_valid) {
+		priv->uopc_saved_gap_mode =
+			readl(priv->nppt_base + NNP_UOPC_GAP_MODE);
+		priv->uopc_saved_fifo_sel0 =
+			readl(priv->nppt_base + NNP_UOPC_FIFO_SELECT0);
+		priv->uopc_saved_fifo_sel1 =
+			readl(priv->nppt_base + NNP_UOPC_FIFO_SELECT1);
+		priv->uopc_saved_fifo_base4 =
+			readl(priv->nppt_base + NNP_UOPC_FIFO_BASE4);
+		priv->uopc_saved_valid = true;
+	}
 	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_UOPC_TCONT_CMD,
 					val, !(val & BIT(3)), 1, 1000);
 	if (ret)
@@ -1896,6 +1927,180 @@ out_gate:
 		writel((readl(priv->nppt_base + NNP_UOPC_INFO_AFULL_GAP) &
 			~GENMASK(4, 0)) | 10U,
 		       priv->nppt_base + NNP_UOPC_INFO_AFULL_GAP);
+	return ret;
+}
+
+int nnp_uopc_configure_for_pon_mode(struct nnp_priv *priv, bool is_epon,
+				    bool is_10g_us)
+{
+	u32 pre_gap = is_10g_us ? 0x00100010U : 0x00110011U;
+	u32 val, gap, sel0, sel1, base4;
+	int ret;
+
+	if (!priv || !priv->nppt_base)
+		return -ENODEV;
+
+	mutex_lock(&priv->np_ind_lock);
+	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_UOPC_TCONT_CMD,
+					val, !(val & BIT(3)), 1, 1000);
+	if (ret)
+		goto out_unlock;
+	writel(val & ~GENMASK(5, 3), priv->nppt_base + NNP_UOPC_TCONT_CMD);
+
+	gap = priv->uopc_saved_valid ? priv->uopc_saved_gap_mode :
+	      readl(priv->nppt_base + NNP_UOPC_GAP_MODE);
+	writel(is_epon ? (gap | BIT(0)) : (gap & ~BIT(0)),
+	       priv->nppt_base + NNP_UOPC_GAP_MODE);
+
+	writel(0x06060606U, priv->nppt_base + NNP_UOPC_BURST_NUM);
+	writel(readl(priv->nppt_base + NNP_UOPC_FIFO_ENABLE1) & ~0xffU,
+	       priv->nppt_base + NNP_UOPC_FIFO_ENABLE1);
+
+	sel0 = priv->uopc_saved_valid ? priv->uopc_saved_fifo_sel0 :
+	       readl(priv->nppt_base + NNP_UOPC_FIFO_SELECT0);
+	sel1 = priv->uopc_saved_valid ? priv->uopc_saved_fifo_sel1 :
+	       readl(priv->nppt_base + NNP_UOPC_FIFO_SELECT1);
+	base4 = priv->uopc_saved_valid ? priv->uopc_saved_fifo_base4 :
+		readl(priv->nppt_base + NNP_UOPC_FIFO_BASE4);
+
+	if (is_epon) {
+		writel(0x08141414U, priv->nppt_base + NNP_UOPC_FIFO_DEPTH);
+		writel(0x000000ffU, priv->nppt_base + NNP_UOPC_FIFO_ENABLE0);
+		writel((sel0 & 0xffff0000U) | 0x0000a954U,
+		       priv->nppt_base + NNP_UOPC_FIFO_SELECT0);
+		writel(sel1 & ~0x3U, priv->nppt_base + NNP_UOPC_FIFO_SELECT1);
+		writel(0x3c281400U, priv->nppt_base + NNP_UOPC_FIFO_BASE0);
+		writel(0x8c786450U, priv->nppt_base + NNP_UOPC_FIFO_BASE1);
+		writel(0x00000000U, priv->nppt_base + NNP_UOPC_FIFO_BASE2);
+		writel(0x00000000U, priv->nppt_base + NNP_UOPC_FIFO_BASE3);
+		writel(base4 & ~0xffU, priv->nppt_base + NNP_UOPC_FIFO_BASE4);
+	} else {
+		writel(0x08090a08U, priv->nppt_base + NNP_UOPC_FIFO_DEPTH);
+		writel(0x0001ffffU, priv->nppt_base + NNP_UOPC_FIFO_ENABLE0);
+		writel(0xaaa95554U, priv->nppt_base + NNP_UOPC_FIFO_SELECT0);
+		writel((sel1 & ~0x3U) | 2U,
+		       priv->nppt_base + NNP_UOPC_FIFO_SELECT1);
+		writel(0x1c120800U, priv->nppt_base + NNP_UOPC_FIFO_BASE0);
+		writel(0x443a3026U, priv->nppt_base + NNP_UOPC_FIFO_BASE1);
+		writel(0x6a61584eU, priv->nppt_base + NNP_UOPC_FIFO_BASE2);
+		writel(0x8e857c73U, priv->nppt_base + NNP_UOPC_FIFO_BASE3);
+		writel((base4 & ~0xffU) | 0x97U,
+		       priv->nppt_base + NNP_UOPC_FIFO_BASE4);
+	}
+
+	writel((readl(priv->nppt_base + NNP_UOPC_PRE_AFULL_GAP0) &
+		~0x0fff0fffU) | pre_gap,
+	       priv->nppt_base + NNP_UOPC_PRE_AFULL_GAP0);
+	writel((readl(priv->nppt_base + NNP_UOPC_PRE_AFULL_GAP1) &
+		~0x0fff0fffU) | pre_gap,
+	       priv->nppt_base + NNP_UOPC_PRE_AFULL_GAP1);
+
+	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_UOPC_TCONT_CMD,
+					val, !(val & BIT(3)), 1, 1000);
+	if (ret)
+		goto out_unlock;
+	writel(val | BIT(3), priv->nppt_base + NNP_UOPC_TCONT_CMD);
+	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_UOPC_TCONT_CMD,
+					val, !(val & BIT(3)), 1, 1000);
+	if (!ret)
+		writel((readl(priv->nppt_base + NNP_UOPC_INFO_AFULL_GAP) &
+			~GENMASK(4, 0)) | 10U,
+		       priv->nppt_base + NNP_UOPC_INFO_AFULL_GAP);
+
+out_unlock:
+	mutex_unlock(&priv->np_ind_lock);
+	return ret;
+}
+
+static int nnp_epon_usch_restore_locked(struct nnp_priv *priv)
+{
+	u16 base = (u16)priv->epon_usch_quiesce_llid << 4;
+	u32 gate, cfg;
+	unsigned int q;
+	int ret = 0;
+
+	gate = nnp_nppt_gate_get(priv, NNP_NPPT_GATE_SCH);
+	for (q = 0U; q < 8U; ++q) {
+		u32 r2 = priv->epon_usch_saved_ram2[q];
+		u32 r3 = priv->epon_usch_saved_ram3[q];
+
+		if (!priv->epon_usch_saved_pq_en && r2 == 0U && r3 == 0U) {
+			r2 = 0x1fffffU;
+			r3 = 0x3fffffU;
+		}
+		ret = nnp_usch_ind_write_locked(priv, 2U, base + q, r2);
+		if (!ret)
+			ret = nnp_usch_ind_write_locked(priv, 3U, base + q, r3);
+		if (ret)
+			break;
+	}
+	cfg = readl(priv->nppt_base + NNP_USCH_CFG);
+	writel(priv->epon_usch_saved_pq_en ? (cfg | BIT(0)) : (cfg & ~BIT(0)),
+	       priv->nppt_base + NNP_USCH_CFG);
+	nnp_nppt_gate_put(priv, gate);
+	priv->epon_usch_quiesced = false;
+	return ret;
+}
+
+int nnp_epon_usch_quiesce(struct nnp_priv *priv, u8 llid_idx, bool quiesce)
+{
+	u16 base;
+	u32 gate;
+	unsigned int q;
+	int ret = 0;
+
+	if (!priv || !priv->nppt_base)
+		return -ENODEV;
+	if (llid_idx >= 8U)
+		llid_idx = 0U;
+
+	mutex_lock(&priv->np_ind_lock);
+	if (quiesce) {
+		if (priv->epon_usch_quiesced &&
+		    priv->epon_usch_quiesce_llid == llid_idx)
+			goto out_unlock;
+		if (priv->epon_usch_quiesced)
+			(void)nnp_epon_usch_restore_locked(priv);
+
+		base = (u16)llid_idx << 4;
+		gate = nnp_nppt_gate_get(priv, NNP_NPPT_GATE_SCH);
+		priv->epon_usch_saved_pq_en =
+			!!(readl(priv->nppt_base + NNP_USCH_CFG) & BIT(0));
+		for (q = 0U; q < 8U; ++q) {
+			u32 r2 = 0x1fffffU, r3 = 0x3fffffU;
+
+			if (!nnp_usch_ind_read_locked(priv, 2U, base + q, &r2))
+				r2 &= 0x1fffffU;
+			if (!nnp_usch_ind_read_locked(priv, 3U, base + q, &r3))
+				r3 &= 0x3fffffU;
+			priv->epon_usch_saved_ram2[q] = r2;
+			priv->epon_usch_saved_ram3[q] = r3;
+			ret = nnp_usch_ind_write_locked(priv, 2U, base + q, 0U);
+			if (!ret)
+				ret = nnp_usch_ind_write_locked(priv, 3U,
+								base + q, 0U);
+			if (ret)
+				break;
+		}
+		if (!ret)
+			writel(readl(priv->nppt_base + NNP_USCH_CFG) | BIT(0),
+			       priv->nppt_base + NNP_USCH_CFG);
+		nnp_nppt_gate_put(priv, gate);
+		if (!ret) {
+			udelay(50);
+			priv->epon_usch_quiesced = true;
+			priv->epon_usch_quiesce_llid = llid_idx;
+		} else {
+			priv->epon_usch_quiesce_llid = llid_idx;
+			(void)nnp_epon_usch_restore_locked(priv);
+		}
+	} else {
+		if (priv->epon_usch_quiesced)
+			ret = nnp_epon_usch_restore_locked(priv);
+	}
+
+out_unlock:
+	mutex_unlock(&priv->np_ind_lock);
 	return ret;
 }
 

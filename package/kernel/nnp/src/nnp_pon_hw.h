@@ -177,6 +177,27 @@ struct nnp_pon_ctx {
 	bool epon_churning_active;
 	u8   epon_churning_key_idx;
 	u32  epon_churning_keys_set;
+	bool epon_connected;
+	bool epon_irq_offline;
+	bool epon_eop_err_wedged;
+	bool epon_recov_paused;
+	bool epon_stall_recovery;
+	u8   epon_llid_idx;
+	u8   epon_recov_stage;
+	u16  epon_assigned_llid;
+	u32  epon_mpcp_nack_cnt;
+	u32  epon_mpcp_dereg_cnt;
+	u32  epon_last_reg_ack;
+	u32  epon_eop_err_cnt;
+	u32  epon_eop_err_total;
+	u32  epon_l1_recov_cnt;
+	u32  epon_l2_recov_cnt;
+	u32  epon_stall_last_reg_req;
+	u32  epon_stall_last_disgate;
+	u32  epon_stall_last_rx_cnt;
+	unsigned long epon_silence_until;
+	unsigned long epon_stall_since_jiffies;
+	unsigned long epon_next_rand_jiffies;
 
 	/* Config mutex (serializes mode switch, PLOAM poll & UAPI ioctls) */
 	struct mutex cfg_lock;
@@ -300,6 +321,15 @@ void nnp_pon_hw_apply_credentials(struct nnp_pon_ctx *pon);
 void nnp_pon_hw_finish_datapath(struct nnp_pon_ctx *pon, u16 primary_gem,
 				 bool have_primary);
 int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force);
+int nnp_pon_epon_soft_reset_locked(struct nnp_pon_ctx *pon);
+int nnp_pon_epon_set_churning_locked(struct nnp_pon_ctx *pon,
+				     const struct zte_pon_epon_churning *ch);
+int nnp_pon_epon_set_ctrl_locked(struct nnp_pon_ctx *pon,
+				 const struct zte_pon_epon_ctrl *ctrl);
+void nnp_pon_epon_fill_info(struct nnp_pon_ctx *pon,
+			    struct zte_pon_epon_info *ei);
+void nnp_pon_epon_sync_data_tx_locked(struct nnp_pon_ctx *pon);
+bool nnp_pon_epon_ds_synced(struct nnp_pon_ctx *pon);
 int nnp_pon_provision_tcont(struct nnp_pon_ctx *pon, u8 tcont_idx,
 			     u16 alloc_id, bool enable);
 int nnp_pon_provision_gem(struct nnp_pon_ctx *pon, u16 gem_id,

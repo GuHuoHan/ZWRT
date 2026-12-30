@@ -539,6 +539,16 @@ struct nnp_priv {
 	bool pon_is_epon;
 	bool pon_has_vlan_rewrite;
 	bool pon_child_populated;
+	bool uopc_saved_valid;
+	u32 uopc_saved_gap_mode;
+	u32 uopc_saved_fifo_sel0;
+	u32 uopc_saved_fifo_sel1;
+	u32 uopc_saved_fifo_base4;
+	bool epon_usch_quiesced;
+	bool epon_usch_saved_pq_en;
+	u8 epon_usch_quiesce_llid;
+	u32 epon_usch_saved_ram2[8];
+	u32 epon_usch_saved_ram3[8];
 	struct net_device *pon_ndev;
 	struct nnp_pon_ctx *pon;
 	u32 ssch_port_rate_kbps[NNP_TM_UNI_HW_PORT_MAX];
@@ -718,6 +728,9 @@ int nnp_tm_set_ssch_mode_locked(struct nnp_priv *priv, u8 uni_hw_port,
 int nnp_tm_set_ssch_mode(struct nnp_priv *priv, u8 uni_hw_port, u8 sp_mask8);
 int nnp_tm_configure_companion_port(struct nnp_priv *priv, u8 uni_hw_port,
 				     u32 rate_kbps, bool q5_sp_strict);
+int nnp_uopc_configure_for_pon_mode(struct nnp_priv *priv, bool is_epon,
+				    bool is_10g_us);
+int nnp_epon_usch_quiesce(struct nnp_priv *priv, u8 llid_idx, bool quiesce);
 void nnp_oc_recalibrate(struct nnp_priv *priv);
 
 void nnp_debugfs_init(struct nnp_priv *priv);

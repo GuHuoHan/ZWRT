@@ -449,6 +449,8 @@ static void nnp_pon_fill_info(struct nnp_pon_ctx *pon,
 	unsigned long flags;
 	u32 pll_reg = 0U, rx_reg = 0U, ugem_pkts = 0U;
 	bool los = nnp_pon_los_detected(pon);
+	bool epon_ds_sync = nnp_pon_mode_is_epon(pon->pon_mode) ?
+			    nnp_pon_epon_ds_synced(pon) : false;
 	u8 opsd = pon->opsd_gpio ?
 		  ((gpiod_get_value_cansleep(pon->opsd_gpio) > 0) ? 1U : 0U) :
 		  0xffU;
@@ -469,9 +471,11 @@ static void nnp_pon_fill_info(struct nnp_pon_ctx *pon,
 	info->rx_los = los ? 1U : 0U;
 	info->pll_locked = (pll_reg & BIT(0)) ? 1U : 0U;
 	info->cdr_locked = (rx_reg & BIT(1)) ? 1U : 0U;
-	info->ds_synced = (pon->pon_mode == NNP_PON_MODE_GPON) ?
-			  (pon->onu_state >= 2U ? 1U : 0U) :
-			  (pon->onu_state >= 3U ? 1U : 0U);
+	info->ds_synced = nnp_pon_mode_is_epon(pon->pon_mode) ?
+			  (epon_ds_sync ? 1U : 0U) :
+			  ((pon->pon_mode == NNP_PON_MODE_GPON) ?
+			   (pon->onu_state >= 2U ? 1U : 0U) :
+			   (pon->onu_state >= 3U ? 1U : 0U));
 	info->keys_derived = pon->ploam_fsm.keys_derived;
 	info->omci_mic_verified = pon->omci_mic_verified ? 1U : 0U;
 	info->service_ready = pon->service_ready ? 1U : 0U;
@@ -580,8 +584,15 @@ static int nnp_pon_apply_uapi_config(struct nnp_pon_ctx *pon,
 		if (same_live_mode) {
 			if ((cfg->flags & ZTE_PON_CFG_F_SET_CRED) &&
 			    (nnp_pon_mode_is_xgmac(pon->pon_mode) ||
-			     pon->pon_mode == NNP_PON_MODE_GPON))
+			     pon->pon_mode == NNP_PON_MODE_GPON ||
+			     nnp_pon_mode_is_epon(pon->pon_mode)))
 				nnp_pon_hw_apply_credentials(pon);
+		} else if (rereg && !force && pon->mac_initialized &&
+			   !pon->emergency_stop && target == pon->pon_mode &&
+			   nnp_pon_mode_is_epon(target)) {
+			err = nnp_pon_epon_soft_reset_locked(pon);
+			if (err)
+				return err;
 		} else {
 			err = nnp_pon_hw_apply_mode(pon, target, force);
 			if (err)
@@ -591,7 +602,8 @@ static int nnp_pon_apply_uapi_config(struct nnp_pon_ctx *pon,
 	} else if ((cfg->flags & ZTE_PON_CFG_F_SET_CRED) &&
 		   pon->mac_initialized &&
 		   (nnp_pon_mode_is_xgmac(pon->pon_mode) ||
-		    pon->pon_mode == NNP_PON_MODE_GPON)) {
+		    pon->pon_mode == NNP_PON_MODE_GPON ||
+		    nnp_pon_mode_is_epon(pon->pon_mode))) {
 		pon->configured_by_uapi = true;
 		nnp_pon_hw_apply_credentials(pon);
 		nnp_pon_uapi_notify_state(pon);
@@ -626,6 +638,56 @@ static int nnp_pon_apply_uapi_datapath(struct nnp_pon_ctx *pon,
 
 	if (dp->count > ZTE_PON_MAX_FLOWS)
 		return -EINVAL;
+
+	if (nnp_pon_mode_is_epon(pon->pon_mode)) {
+		memset(&vcfg, 0, sizeof(vcfg));
+		vcfg.mode = NNP_PON_VLAN_MODE_PASS;
+		vcfg.ani_pbit = NNP_PON_PBIT_PRESERVE;
+
+		for (i = 0U; i < dp->count; ++i) {
+			const struct zte_pon_flow *fl = &dp->flows[i];
+
+			if (fl->vlan_act > ZTE_PON_VLAN_PUSH_ANI)
+				return -EINVAL;
+			if (fl->multicast)
+				continue;
+			has_uc = true;
+			if (fl->vlan_act != ZTE_PON_VLAN_PASS ||
+			    fl->ani_vid != 0U || fl->uni_vid != 0U)
+				all_untagged_uc = false;
+			if (vcfg.mode == NNP_PON_VLAN_MODE_PASS &&
+			    fl->vlan_act != ZTE_PON_VLAN_PASS &&
+			    fl->ani_vid >= 1U && fl->ani_vid <= 4094U) {
+				vcfg.mode = fl->vlan_act;
+				vcfg.ani_vid = fl->ani_vid;
+				vcfg.uni_vid = (fl->uni_vid >= 1U &&
+						fl->uni_vid <= 4094U) ?
+					       fl->uni_vid : fl->ani_vid;
+				vcfg.ani_pbit = nnp_pon_first_pbit(
+					fl->pbit_mask);
+				if (nnp_pon_validate_vlan_cfg(&vcfg) != 0)
+					vcfg.mode = NNP_PON_VLAN_MODE_PASS;
+			}
+		}
+
+		spin_lock_irqsave(&pon->lock, flags);
+		pon->flow_count = (u16)dp->count;
+		memcpy(pon->uapi_flows, dp->flows,
+		       dp->count * sizeof(struct zte_pon_flow));
+		pon->vlan_cfg = vcfg;
+		pon->untagged_bridge_pass = has_uc && all_untagged_uc &&
+					    pon->ndev &&
+					    netif_is_bridge_port(pon->ndev);
+		pon->core->pon_has_vlan_rewrite =
+			!pon->untagged_bridge_pass &&
+			(vcfg.mode != NNP_PON_VLAN_MODE_PASS);
+		pon->service_ready = (dp->service_ready != 0U);
+		spin_unlock_irqrestore(&pon->lock, flags);
+
+		nnp_pon_epon_sync_data_tx_locked(pon);
+		nnp_pon_uapi_notify_state(pon);
+		return 0;
+	}
 
 	if (dp->count == 0U) {
 		nnp_pon_clear_stale_data_hw(pon);
@@ -1026,17 +1088,9 @@ static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 			ret = -EFAULT;
 			break;
 		}
-		if (!nnp_pon_mode_is_epon(pon->pon_mode)) {
-			ret = -EOPNOTSUPP;
-		} else if (ch.llid_idx > 7U || ch.key_idx > 1U ||
-			   (ch.key_len != 3U && ch.key_len != 9U &&
-			    ch.key_len != 16U)) {
-			ret = -EINVAL;
-		} else {
-			pon->epon_churning_active = true;
-			pon->epon_churning_key_idx = ch.key_idx;
-			pon->epon_churning_keys_set++;
-		}
+		mutex_lock(&pon->cfg_lock);
+		ret = nnp_pon_epon_set_churning_locked(pon, &ch);
+		mutex_unlock(&pon->cfg_lock);
 		memzero_explicit(&ch, sizeof(ch));
 		break;
 	}
@@ -1052,18 +1106,9 @@ static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 			ret = -EFAULT;
 			break;
 		}
-		if (!nnp_pon_mode_is_epon(pon->pon_mode)) {
-			ret = -EOPNOTSUPP;
-			break;
-		}
-		if (ctrl.flags & ZTE_PON_EPON_CTRL_F_FEC_TX)
-			pon->epon_fec_tx_en = !!ctrl.fec_tx;
-		if (ctrl.flags & ZTE_PON_EPON_CTRL_F_FEC_RX)
-			pon->epon_fec_rx_en = !!ctrl.fec_rx;
-		if (ctrl.flags & ZTE_PON_EPON_CTRL_F_WAN_EN) {
-			pon->service_ready = !!ctrl.wan_en;
-			nnp_pon_sync_carrier(pon);
-		}
+		mutex_lock(&pon->cfg_lock);
+		ret = nnp_pon_epon_set_ctrl_locked(pon, &ctrl);
+		mutex_unlock(&pon->cfg_lock);
 		break;
 	}
 
@@ -1075,21 +1120,9 @@ static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 			ret = -ENOMEM;
 			break;
 		}
-		ei->version = ZTE_PON_EPON_INFO_VERSION;
-		ei->pon_mode = pon->pon_mode;
-		ei->assigned_llid = pon->onu_id;
-		ei->registered = (pon->onu_id < 0xfffeU) ? 1U : 0U;
-		ei->fec_rx_en = pon->epon_fec_rx_en ? 1U : 0U;
-		ei->fec_tx_en = pon->epon_fec_tx_en ? 1U : 0U;
-		ei->churning_active = pon->epon_churning_active ? 1U : 0U;
-		ei->churning_key_idx = pon->epon_churning_key_idx;
-		ei->churning_keys_set = pon->epon_churning_keys_set;
-		if (pon->ndev)
-			memcpy(ei->mac_addr, pon->ndev->dev_addr, ETH_ALEN);
-		if (pon->core) {
-			ei->rx_oam_cnt = (u32)pon->core->rx_epon_oam_frames;
-			ei->tx_oam_cnt = (u32)pon->core->tx_q0_oam_frames;
-		}
+		mutex_lock(&pon->cfg_lock);
+		nnp_pon_epon_fill_info(pon, ei);
+		mutex_unlock(&pon->cfg_lock);
 		if (copy_to_user(uarg, ei, sizeof(*ei)))
 			ret = -EFAULT;
 		kfree(ei);

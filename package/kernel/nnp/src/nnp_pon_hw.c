@@ -47,7 +47,8 @@ void nnp_pon_sync_carrier(struct nnp_pon_ctx *pon)
 	spin_lock_irqsave(&pon->lock, flags);
 	ready = pon->data_tx_enabled &&
 		pon->active_data_meta4 != NNP_PON_TX_IDLE_META4 &&
-		(nnp_pon_mode_is_epon(pon->pon_mode) || pon->onu_state == 5U);
+		pon->onu_state == 5U &&
+		(!nnp_pon_mode_is_epon(pon->pon_mode) || pon->service_ready);
 	spin_unlock_irqrestore(&pon->lock, flags);
 
 	if (netif_running(pon->ndev) && ready)
@@ -1125,12 +1126,775 @@ static void nnp_pon_hw_init_omci_fifo(struct nnp_pon_ctx *pon)
 	}
 }
 
+static u32 nnp_pon_epon_irq_enable_bits(u8 mode)
+{
+	if (mode == NNP_PON_MODE_10GEPON_SYM)
+		return BIT(9) | BIT(10);
+	if (mode == NNP_PON_MODE_10GEPON_ASYM)
+		return BIT(8) | BIT(10);
+	if (mode == NNP_PON_MODE_EPON)
+		return BIT(8);
+	return 0U;
+}
+
+static void nnp_pon_epon_apply_irq_mask(struct nnp_pon_ctx *pon)
+{
+	u32 bits;
+
+	if (!pon || !pon->pon_base || pon->disabled || !pon->mac_initialized)
+		return;
+	bits = nnp_pon_epon_irq_enable_bits(pon->pon_mode);
+	if (bits)
+		writel(~bits, pon->pon_base + NNP_PON_TOP_INT_MASK);
+}
+
+static void nnp_pon_epon_flush_ctrl_ring(struct nnp_pon_ctx *pon)
+{
+	unsigned long flags;
+
+	if (!pon)
+		return;
+	spin_lock_irqsave(&pon->omci_rx_lock, flags);
+	pon->omci_head = 0U;
+	pon->omci_tail = 0U;
+	pon->omci_count = 0U;
+	spin_unlock_irqrestore(&pon->omci_rx_lock, flags);
+}
+
+static void nnp_pon_epon_flush_offload(struct nnp_pon_ctx *pon)
+{
+	if (!pon || !pon->core)
+		return;
+	nnp_flow_offload_flush_port(pon->core, pon->core->pon_hw_port);
+}
+
+static void nnp_pon_epon_set_state(struct nnp_pon_ctx *pon, u8 state,
+				   u16 onu_id)
+{
+	unsigned long flags;
+	bool changed;
+
+	if (!pon)
+		return;
+	spin_lock_irqsave(&pon->lock, flags);
+	changed = (pon->onu_state != state || pon->onu_id != onu_id);
+	pon->onu_state = state;
+	pon->onu_id = onu_id;
+	if (changed)
+		pon->state_seq++;
+	spin_unlock_irqrestore(&pon->lock, flags);
+	if (changed)
+		nnp_pon_uapi_notify_state(pon);
+}
+
+void nnp_pon_epon_sync_data_tx_locked(struct nnp_pon_ctx *pon)
+{
+	unsigned long flags;
+	u32 meta4 = NNP_PON_TX_IDLE_META4;
+	bool enable = false;
+	u8 llid_idx;
+
+	if (!pon || !nnp_pon_mode_is_epon(pon->pon_mode))
+		return;
+
+	spin_lock_irqsave(&pon->lock, flags);
+	llid_idx = pon->epon_llid_idx & 0x7U;
+	if (pon->mac_initialized && !pon->disabled && !pon->emergency_stop &&
+	    pon->onu_state == 5U && pon->epon_assigned_llid < 0xfffeU &&
+	    pon->service_ready) {
+		if (nnp_pon_encode_epon_tx_meta4(llid_idx, 0U, llid_idx,
+						 &meta4) == 0) {
+			pon->default_tcont = llid_idx;
+			pon->default_qid = 0U;
+			pon->default_data_gem = llid_idx;
+			pon->active_data_meta4 = meta4;
+			pon->data_tx_enabled = true;
+			enable = true;
+		}
+	}
+	if (!enable) {
+		pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
+		pon->data_tx_enabled = false;
+	}
+	spin_unlock_irqrestore(&pon->lock, flags);
+
+	nnp_pon_sync_carrier(pon);
+}
+
+bool nnp_pon_epon_ds_synced(struct nnp_pon_ctx *pon)
+{
+	if (!pon || !pon->pon_base || !pon->mac_initialized)
+		return false;
+	if (pon->pon_mode == NNP_PON_MODE_10GEPON_SYM ||
+	    pon->pon_mode == NNP_PON_MODE_10GEPON_ASYM)
+		return readl(pon->pon_base + 0x200804U) != 0U;
+	if (pon->pon_mode == NNP_PON_MODE_EPON)
+		return nnp_pon_serdes_hw_ready(pon) &&
+		       ((readl(pon->serdes_base + 0xe4U) & 0x3U) == BIT(1));
+	return false;
+}
+
+static void nnp_pon_epon_random_delay(struct nnp_pon_ctx *pon, u8 mode)
+{
+	u32 r;
+
+	if (!pon || !pon->pon_base)
+		return;
+	r = get_random_u32();
+	if (mode == NNP_PON_MODE_10GEPON_SYM) {
+		writel((readl(pon->pon_base + 0x1c006cU) & ~0x03ff0000U) |
+		       ((r & 0x3ffU) << 16),
+		       pon->pon_base + 0x1c006cU);
+	} else {
+		writel((readl(pon->pon_base + 0x180024U) & ~0x00ff0000U) |
+		       BIT(23) | ((r % 127U) << 16),
+		       pon->pon_base + 0x180024U);
+	}
+}
+
+static void nnp_pon_epon_write_mac(struct nnp_pon_ctx *pon, u8 mode,
+				   u8 llid_idx, const u8 *mac)
+{
+	u32 reg0, r0, r1;
+
+	if (!pon || !pon->pon_base || !mac || llid_idx >= 8U)
+		return;
+	reg0 = (mode == NNP_PON_MODE_10GEPON_SYM) ?
+	       (0x1c0080U + (u32)llid_idx * 8U) :
+	       (0x180048U + (u32)llid_idx * 8U);
+	r0 = (readl(pon->pon_base + reg0) & 0x0000ffffU) |
+	     ((u32)mac[0] << 24) | ((u32)mac[1] << 16);
+	r1 = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
+	     ((u32)mac[4] << 8) | (u32)mac[5];
+	writel(r0, pon->pon_base + reg0);
+	writel(r1, pon->pon_base + reg0 + 4U);
+}
+
+static void nnp_pon_epon_wait_llid_down(struct nnp_pon_ctx *pon, u32 reg_off)
+{
+	unsigned int i;
+
+	if (!pon || !pon->pon_base)
+		return;
+	for (i = 0U; i < 40U; ++i) {
+		if (((readl(pon->pon_base + reg_off) >> 8) & 0xffU) == 0U)
+			break;
+		usleep_range(500, 1000);
+	}
+}
+
+static void nnp_pon_epon_snapshot_stall(struct nnp_pon_ctx *pon, u8 mode)
+{
+	if (!pon || !pon->pon_base)
+		return;
+	if (mode == NNP_PON_MODE_10GEPON_ASYM || mode == NNP_PON_MODE_EPON) {
+		pon->epon_stall_last_rx_cnt = readl(pon->pon_base + 0x180160U);
+		pon->epon_stall_last_disgate = readl(pon->pon_base + 0x18014cU);
+		pon->epon_stall_last_reg_req = readl(pon->pon_base + 0x180154U);
+	} else {
+		pon->epon_stall_last_rx_cnt = 0U;
+		pon->epon_stall_last_disgate = 0U;
+		pon->epon_stall_last_reg_req = 0U;
+	}
+	pon->epon_stall_since_jiffies = 0;
+}
+
+static void nnp_pon_epon_set_connect_locked(struct nnp_pon_ctx *pon,
+					    bool enable)
+{
+	void __iomem *base;
+	u8 mode;
+
+	if (!pon || !pon->pon_base || !nnp_pon_mode_is_epon(pon->pon_mode))
+		return;
+	base = pon->pon_base;
+	mode = pon->pon_mode;
+
+	if (enable) {
+		if (pon->disabled || pon->emergency_stop ||
+		    (pon->defer_tx_until_configured &&
+		     !nnp_pon_activation_allowed(pon)))
+			return;
+		if (pon->ndev)
+			nnp_pon_epon_write_mac(pon, mode, 0U,
+					       pon->ndev->dev_addr);
+		if (mode == NNP_PON_MODE_10GEPON_SYM) {
+			nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx,
+					      false);
+			pon->epon_irq_offline = false;
+			writel(readl(base + 0x1c0008U) | BIT(0),
+			       base + 0x1c0008U);
+			writel((readl(base + 0x1c0a44U) & ~0x3U) | 0x3U,
+			       base + 0x1c0a44U);
+			writel((readl(base + 0x1c0a44U) & ~0x3U) | 0x2U,
+			       base + 0x1c0a44U);
+			writel(readl(base + 0x1c0004U) | BIT(0),
+			       base + 0x1c0004U);
+			writel(readl(base + 0x200880U) | BIT(0),
+			       base + 0x200880U);
+		} else if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+			writel(0U, base + 0x180370U);
+			nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx,
+					      false);
+			pon->epon_irq_offline = false;
+			writel(readl(base + 0x180004U) | BIT(0),
+			       base + 0x180004U);
+			writel(readl(base + 0x180034U) & ~BIT(31),
+			       base + 0x180034U);
+			writel(readl(base + 0x180000U) | BIT(1),
+			       base + 0x180000U);
+			writel(1U, base + 0x200880U);
+		} else {
+			nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx,
+					      false);
+			pon->epon_irq_offline = false;
+			writel(readl(base + 0x180004U) | BIT(0),
+			       base + 0x180004U);
+			writel(readl(base + 0x180034U) & ~BIT(31),
+			       base + 0x180034U);
+			writel(readl(base + 0x180000U) | BIT(1) | BIT(0),
+			       base + 0x180000U);
+		}
+		pon->epon_connected = true;
+	} else {
+		nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx, true);
+		nnp_pon_epon_flush_offload(pon);
+		if (mode == NNP_PON_MODE_10GEPON_SYM) {
+			writel(readl(base + 0x1c0008U) & ~BIT(0),
+			       base + 0x1c0008U);
+			nnp_pon_epon_wait_llid_down(pon, 0x1c0008U);
+			writel(readl(base + 0x1c0004U) & ~BIT(0),
+			       base + 0x1c0004U);
+			writel(readl(base + 0x200880U) & ~BIT(0),
+			       base + 0x200880U);
+		} else if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+			writel(1U, base + 0x180370U);
+			writel(readl(base + 0x180004U) & ~BIT(0),
+			       base + 0x180004U);
+			nnp_pon_epon_wait_llid_down(pon, 0x180004U);
+			writel(readl(base + 0x180000U) & ~BIT(1),
+			       base + 0x180000U);
+			writel(0U, base + 0x200880U);
+			writel(0x50U, base + 0x180368U);
+		} else {
+			writel(readl(base + 0x180004U) & ~BIT(0),
+			       base + 0x180004U);
+			nnp_pon_epon_wait_llid_down(pon, 0x180004U);
+			writel(readl(base + 0x180000U) & ~(BIT(1) | BIT(0)),
+			       base + 0x180000U);
+		}
+		pon->epon_connected = false;
+	}
+}
+
+static void nnp_pon_epon_hw_init_locked(struct nnp_pon_ctx *pon, u8 mode)
+{
+	void __iomem *base;
+	bool is_132;
+
+	if (!pon || !pon->pon_base)
+		return;
+	base = pon->pon_base;
+	is_132 = pon->core && pon->core->is_zx279132;
+
+	if (!is_132)
+		writel(1U, base + 0x80U);
+
+	pon->epon_assigned_llid = 0xffffU;
+	pon->epon_llid_idx = 0U;
+	pon->epon_connected = false;
+	pon->epon_churning_active = false;
+	pon->epon_silence_until = 0;
+	pon->epon_eop_err_cnt = 0U;
+	pon->epon_eop_err_wedged = false;
+	pon->epon_irq_offline = false;
+
+	if (mode == NNP_PON_MODE_10GEPON_SYM) {
+		writel(0x00000106U, base + 0x18U);
+		writel(0x00000006U, base + 0x1c0004U);
+		writel(0x00000000U, base + 0x200880U);
+		writel(0x00000001U, base + 0x1c0084U);
+		writel(0x000000c9U, base + 0x24U);
+		writel(0x80000003U, base + 0x1c0110U);
+		writel(0x00000000U, base + 0x1c0014U);
+		writel(0x00000000U, base + 0x1c0018U);
+		writel(0x6f00100bU, base + 0x1c0a48U);
+		writel(0x00000002U, base + 0x1c0a40U);
+		writel(is_132 ? 0x32U : 0x34U, base + 0x1c0048U);
+		writel(0xffffff00U, base + 0x2009fcU);
+		writel(0xffffff7eU, base + 0x200a00U);
+		writel(0xc1900000U, base + 0x1c005cU);
+		writel(0x61a88158U, base + 0x68U);
+		writel(0x00000002U, base + 0x1c0064U);
+		writel(0x00000003U, base + 0x1c064cU);
+		writel(0x001b300cU, base + 0x1c0074U);
+		writel(0x0000070cU, base + 0x1c00dcU);
+		nnp_pon_epon_random_delay(pon, mode);
+		writel(0x00000006U, base + 0x18U);
+		if (is_132) {
+			writel(0x00000000U, base + 0x200898U);
+			writel(0x0000007cU, base + 0x20089cU);
+		}
+		writel(0x00000000U, base + 0x2008c0U);
+		writel(0x00000001U, base + 0x200888U);
+		pon->epon_fec_rx_en = true;
+		pon->epon_fec_tx_en = true;
+	} else if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+		writel(0x00000104U, base + 0x18U);
+		writel(0x00000000U, base + 0x200880U);
+		udelay(50);
+		writel(0x00000000U, base + 0x180370U);
+		writel(0x00000050U, base + 0x180368U);
+		pon->epon_irq_offline = false;
+		writel(0x000000c9U, base + 0x24U);
+		if (is_132)
+			writel((readl(base + 0x68U) & 0xffff0000U) | 0x811aU,
+			       base + 0x68U);
+		else
+			writel(0x61a88158U, base + 0x68U);
+		writel(0x00000bd8U, base + 0x6cU);
+		writel(0x00000300U, base + 0x20U);
+		writel(0x00000001U, base + 0x18004cU);
+		writel(0x000003e8U, base + 0x18001cU);
+		writel(0x2b200000U, base + 0x180028U);
+		writel(0x01010101U, base + 0x180100U);
+		writel(is_132 ? 0x010040cbU : 0x010041cbU, base + 0x180000U);
+		writel(0x00000006U, base + 0x180030U);
+		writel(0x003c0001U, base + 0x180004U);
+		writel(0x41900000U, base + 0x180008U);
+		writel(0x00000000U, base + 0x180014U);
+		writel(0x0000ff00U, base + 0x180018U);
+		writel(0xffffff7eU, base + 0x2001fcU);
+		writel(0x00000001U, base + 0x24000cU);
+		writel(readl(base + 0x180374U) | BIT(13), base + 0x180374U);
+		writel(0x80000003U, base + 0x1800f0U);
+		writel(0x00000004U, base + 0x18U);
+		nnp_pon_epon_random_delay(pon, mode);
+		writel(0x00000000U, base + 0x200898U);
+		writel(0x0000007cU, base + 0x20089cU);
+		writel(readl(base + 0x140100U) | BIT(2), base + 0x140100U);
+		writel(0x00000000U, base + 0x2008c0U);
+		writel(0x00000001U, base + 0x200888U);
+		pon->epon_fec_rx_en = true;
+		pon->epon_fec_tx_en = false;
+	} else {
+		writel(0x00000101U, base + 0x18U);
+		writel(0x000000c8U, base + 0x24U);
+		writel(0x61a88158U, base + 0x68U);
+		writel(0x00000bd8U, base + 0x6cU);
+		writel(0x00000300U, base + 0x20U);
+		writel(0x00000001U, base + 0x18004cU);
+		writel(0x000003e8U, base + 0x18001cU);
+		writel(0x26202020U, base + 0x180028U);
+		writel(0x01010101U, base + 0x180100U);
+		writel(0x01004088U, base + 0x180000U);
+		writel(0x00000006U, base + 0x180030U);
+		writel(0x003c0001U, base + 0x180004U);
+		writel(0x41900000U, base + 0x180008U);
+		writel(readl(base + 0x180374U) | BIT(13), base + 0x180374U);
+		writel(0x00000000U, base + 0x180014U);
+		writel(0x00000000U, base + 0x180018U);
+		writel(0x80000003U, base + 0x1800f0U);
+		nnp_pon_epon_random_delay(pon, mode);
+		writel(0x00000001U, base + 0x18U);
+		pon->epon_fec_rx_en = false;
+		pon->epon_fec_tx_en = false;
+	}
+
+	nnp_pon_epon_snapshot_stall(pon, mode);
+}
+
+int nnp_pon_epon_soft_reset_locked(struct nnp_pon_ctx *pon)
+{
+	unsigned long flags;
+	bool was_online;
+	u8 mode;
+
+	if (!pon || !pon->pon_base || !nnp_pon_mode_is_epon(pon->pon_mode))
+		return -EOPNOTSUPP;
+
+	mode = pon->pon_mode;
+	was_online = (pon->onu_state == 5U || pon->service_ready);
+
+	spin_lock_irqsave(&pon->lock, flags);
+	pon->data_tx_enabled = false;
+	pon->service_ready = false;
+	pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
+	pon->onu_state = 1U;
+	pon->onu_id = 0x3ffU;
+	pon->epon_assigned_llid = 0xffffU;
+	pon->epon_churning_active = false;
+	pon->state_seq++;
+	spin_unlock_irqrestore(&pon->lock, flags);
+	nnp_pon_sync_carrier(pon);
+
+	WRITE_ONCE(pon->mac_initialized, false);
+	writel(0xffffffffU, pon->pon_base + NNP_PON_TOP_INT_MASK);
+	nnp_pon_epon_set_connect_locked(pon, false);
+	nnp_pon_epon_flush_ctrl_ring(pon);
+	if (was_online)
+		nnp_pon_epon_flush_offload(pon);
+
+	if (pon->core && pon->core->nppt_base) {
+		writel((mode == NNP_PON_MODE_10GEPON_SYM) ? 1U : 0U,
+		       pon->core->nppt_base + 0x20080U);
+		nnp_uopc_configure_for_pon_mode(
+			pon->core, true, mode == NNP_PON_MODE_10GEPON_SYM);
+	}
+	msleep(20);
+
+	nnp_pon_epon_hw_init_locked(pon, mode);
+	nnp_pon_serdes_unlock(pon);
+	WRITE_ONCE(pon->mac_initialized, true);
+
+	nnp_pon_hw_apply_credentials(pon);
+	if (!pon->disabled && !pon->emergency_stop) {
+		nnp_pon_set_tx_power(pon, true);
+		if (!pon->defer_tx_until_configured ||
+		    nnp_pon_activation_allowed(pon))
+			nnp_pon_epon_set_connect_locked(pon, true);
+	}
+	nnp_pon_epon_apply_irq_mask(pon);
+	nnp_pon_uapi_notify_state(pon);
+	return 0;
+}
+
+static void nnp_pon_epon_set_fec_locked(struct nnp_pon_ctx *pon,
+					bool set_rx, bool fec_rx,
+					bool set_tx, bool fec_tx)
+{
+	void __iomem *base;
+	u8 mode;
+
+	if (!pon || !pon->pon_base || !pon->mac_initialized ||
+	    !nnp_pon_mode_is_epon(pon->pon_mode))
+		return;
+	base = pon->pon_base;
+	mode = pon->pon_mode;
+
+	if (mode == NNP_PON_MODE_10GEPON_SYM ||
+	    mode == NNP_PON_MODE_10GEPON_ASYM) {
+		if (set_rx) {
+			bool rx_was_on = !!(readl(base + 0x200880U) & BIT(0));
+
+			writel(0U, base + 0x200880U);
+			writel(fec_rx ? 0U : 1U, base + 0x2008c0U);
+			writel(fec_rx ? 1U : 0U, base + 0x200888U);
+			if (rx_was_on)
+				writel(1U, base + 0x200880U);
+			pon->epon_fec_rx_en = fec_rx;
+		}
+		if (set_tx) {
+			if (mode == NNP_PON_MODE_10GEPON_SYM) {
+				bool tx_was_on =
+					!!(readl(base + 0x1c0004U) & BIT(0));
+
+				writel(0U, base + 0x1c0004U);
+				writel(fec_tx ? 0x3U : 0x5U, base + 0x1c064cU);
+				writel(fec_tx ? 0x001b300cU : 0x0000300cU,
+				       base + 0x1c0074U);
+				if (pon->core && pon->core->nppt_base)
+					writel(fec_tx ? 1U : 0U,
+					       pon->core->nppt_base + 0x20080U);
+				writel(BIT(1) | (fec_tx ? BIT(2) : 0U) |
+				       (tx_was_on ? BIT(0) : 0U),
+				       base + 0x1c0004U);
+			} else if (pon->core && pon->core->nppt_base) {
+				writel(fec_tx ? 1U : 0U,
+				       pon->core->nppt_base + 0x20080U);
+			}
+			pon->epon_fec_tx_en = fec_tx;
+		}
+	} else if (set_rx || set_tx) {
+		bool en = set_tx ? fec_tx : fec_rx;
+		u32 r0 = readl(base + 0x180000U);
+
+		writel(en ? (r0 | BIT(3)) : (r0 & ~BIT(3)), base + 0x180000U);
+		pon->epon_fec_rx_en = en;
+		pon->epon_fec_tx_en = en;
+	}
+}
+
+static bool nnp_pon_epon_wait_churning_ready(void __iomem *base)
+{
+	unsigned int i;
+
+	for (i = 0U; i < 40U; ++i) {
+		if (readl(base + 0x200818U) != 0U)
+			return true;
+		udelay(5);
+	}
+	return false;
+}
+
+int nnp_pon_epon_set_churning_locked(struct nnp_pon_ctx *pon,
+				     const struct zte_pon_epon_churning *ch)
+{
+	void __iomem *base;
+	u8 mode;
+
+	if (!pon || !pon->pon_base || !pon->mac_initialized ||
+	    !nnp_pon_mode_is_epon(pon->pon_mode))
+		return -EOPNOTSUPP;
+	if (!ch || ch->llid_idx > 7U || ch->key_idx > 1U)
+		return -EINVAL;
+
+	base = pon->pon_base;
+	mode = pon->pon_mode;
+
+	if (mode == NNP_PON_MODE_10GEPON_SYM ||
+	    mode == NNP_PON_MODE_10GEPON_ASYM) {
+		if (ch->key_len != 9U && ch->key_len != 16U)
+			return -EINVAL;
+		if (!nnp_pon_epon_wait_churning_ready(base))
+			return -ETIMEDOUT;
+		writel(((u32)ch->llid_idx << 1) | ((u32)ch->key_idx & 1U),
+		       base + 0x200814U);
+		if (!nnp_pon_epon_wait_churning_ready(base))
+			return -ETIMEDOUT;
+		if (ch->key_len == 9U) {
+			writel((u32)ch->key[0], base + 0x200824U);
+			writel(get_unaligned_be32(&ch->key[1]),
+			       base + 0x200820U);
+			writel(get_unaligned_be32(&ch->key[5]),
+			       base + 0x20081cU);
+		} else {
+			writel(get_unaligned_be32(&ch->key[12]),
+			       base + 0x200828U);
+			writel(get_unaligned_be32(&ch->key[8]),
+			       base + 0x200824U);
+			writel(get_unaligned_be32(&ch->key[4]),
+			       base + 0x200820U);
+			writel(get_unaligned_be32(&ch->key[0]),
+			       base + 0x20081cU);
+		}
+	} else {
+		u32 r88;
+
+		if (ch->key_len != 3U)
+			return -EINVAL;
+		r88 = readl(base + 0x180088U) & 0xff000000U;
+		r88 |= ((u32)ch->key[0] << 16) | ((u32)ch->key[1] << 8) |
+		       (u32)ch->key[2];
+		writel(r88, base + 0x180088U);
+		writel(BIT(31) | (((u32)ch->key_idx & 1U) << 8) |
+		       BIT(ch->llid_idx & 7U),
+		       base + 0x1800acU);
+	}
+
+	pon->epon_churning_active = true;
+	pon->epon_churning_key_idx = ch->key_idx;
+	pon->epon_churning_keys_set++;
+	return 0;
+}
+
+int nnp_pon_epon_set_ctrl_locked(struct nnp_pon_ctx *pon,
+				 const struct zte_pon_epon_ctrl *ctrl)
+{
+	unsigned long flags;
+
+	if (!pon || !pon->pon_base || !nnp_pon_mode_is_epon(pon->pon_mode))
+		return -EOPNOTSUPP;
+	if (!ctrl)
+		return -EINVAL;
+
+	if (ctrl->flags &
+	    (ZTE_PON_EPON_CTRL_F_FEC_RX | ZTE_PON_EPON_CTRL_F_FEC_TX)) {
+		nnp_pon_epon_set_fec_locked(
+			pon,
+			!!(ctrl->flags & ZTE_PON_EPON_CTRL_F_FEC_RX),
+			!!ctrl->fec_rx,
+			!!(ctrl->flags & ZTE_PON_EPON_CTRL_F_FEC_TX),
+			!!ctrl->fec_tx);
+	}
+
+	if (ctrl->flags & ZTE_PON_EPON_CTRL_F_SILENCE) {
+		if (ctrl->silence_sec > 0U) {
+			u32 sec = min_t(u32, ctrl->silence_sec, 600U);
+			u32 llid_off = (pon->pon_mode == NNP_PON_MODE_10GEPON_SYM) ?
+				       0x1c0008U : 0x180004U;
+			unsigned long until = jiffies + msecs_to_jiffies(sec * 1000U);
+
+			if (!until)
+				until = 1UL;
+			nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx, true);
+			nnp_pon_epon_flush_offload(pon);
+			if (pon->mac_initialized) {
+				writel(readl(pon->pon_base + llid_off) & ~BIT(0),
+				       pon->pon_base + llid_off);
+				if (pon->pon_mode == NNP_PON_MODE_10GEPON_ASYM) {
+					writel(1U, pon->pon_base + 0x180370U);
+					writel(0x50U, pon->pon_base + 0x180368U);
+				}
+			}
+			nnp_pon_epon_flush_ctrl_ring(pon);
+			spin_lock_irqsave(&pon->lock, flags);
+			pon->service_ready = false;
+			pon->data_tx_enabled = false;
+			pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
+			pon->epon_assigned_llid = 0xffffU;
+			pon->epon_churning_active = false;
+			spin_unlock_irqrestore(&pon->lock, flags);
+			pon->epon_silence_until = until;
+			nnp_pon_epon_set_state(pon, 1U, 0x3ffU);
+			nnp_pon_sync_carrier(pon);
+		} else if (pon->epon_silence_until) {
+			pon->epon_silence_until = 0;
+			pon->epon_recov_stage = 0U;
+			pon->epon_recov_paused = false;
+			if (!pon->disabled && !pon->emergency_stop)
+				(void)nnp_pon_epon_soft_reset_locked(pon);
+		}
+	}
+
+	if (ctrl->flags & ZTE_PON_EPON_CTRL_F_WAN_EN) {
+		bool want = !!ctrl->wan_en;
+
+		spin_lock_irqsave(&pon->lock, flags);
+		pon->service_ready = want;
+		spin_unlock_irqrestore(&pon->lock, flags);
+		nnp_pon_epon_sync_data_tx_locked(pon);
+		if (!want)
+			nnp_pon_epon_flush_offload(pon);
+		nnp_pon_uapi_notify_state(pon);
+	}
+
+	return 0;
+}
+
+void nnp_pon_epon_fill_info(struct nnp_pon_ctx *pon,
+			    struct zte_pon_epon_info *ei)
+{
+	void __iomem *base;
+	u8 mode, llid_idx = 0U;
+	u32 mask = 0U;
+	u16 assigned = 0xffffU;
+
+	if (!pon || !ei)
+		return;
+
+	memset(ei, 0, sizeof(*ei));
+	ei->version = ZTE_PON_EPON_INFO_VERSION;
+	mode = pon->pon_mode;
+	ei->pon_mode = mode;
+	ei->assigned_llid = 0xffffU;
+	ei->fec_rx_en = pon->epon_fec_rx_en ? 1U : 0U;
+	ei->fec_tx_en = pon->epon_fec_tx_en ? 1U : 0U;
+	ei->churning_active = pon->epon_churning_active ? 1U : 0U;
+	ei->churning_key_idx = pon->epon_churning_key_idx;
+	ei->churning_keys_set = pon->epon_churning_keys_set;
+	ei->mpcp_nack_cnt = pon->epon_mpcp_nack_cnt;
+	ei->mpcp_dereg_cnt = pon->epon_mpcp_dereg_cnt;
+	ei->eop_err_cnt = pon->epon_eop_err_total;
+	ei->l1_recov_cnt = pon->epon_l1_recov_cnt;
+	ei->l2_recov_cnt = pon->epon_l2_recov_cnt;
+
+	if (pon->ndev)
+		memcpy(ei->mac_addr, pon->ndev->dev_addr, ETH_ALEN);
+	if (pon->core) {
+		ei->rx_oam_cnt = (u32)pon->core->rx_epon_oam_frames;
+		ei->tx_oam_cnt = (u32)pon->core->tx_q0_oam_frames;
+		if (pon->core->nppt_base) {
+			ei->uopc_pre_gap =
+				readl(pon->core->nppt_base + NNP_UOPC_PRE_AFULL_GAP0);
+			ei->uopc_fifo_sel0 =
+				readl(pon->core->nppt_base + NNP_UOPC_FIFO_SELECT0);
+			ei->red_fec_en = readl(pon->core->nppt_base + 0x20080U);
+		}
+	}
+
+	if (!pon->pon_base || !pon->mac_initialized ||
+	    !nnp_pon_mode_is_epon(mode))
+		return;
+	base = pon->pon_base;
+
+	if (mode == NNP_PON_MODE_10GEPON_SYM) {
+		u32 r8 = readl(base + 0x1c0008U);
+
+		ei->reg_state_reg = r8;
+		mask = (r8 >> 8) & 0xffU;
+		if (mask) {
+			llid_idx = (u8)__ffs(mask);
+			assigned = (u16)(readl(base + 0x1c0080U +
+					       (u32)llid_idx * 8U) & 0xffffU);
+		}
+		ei->dn_sync_reg = readl(base + 0x200804U);
+		ei->ds_sync = (ei->dn_sync_reg != 0U) ? 1U : 0U;
+		ei->los_reg = readl(base + 0x20083cU);
+		ei->mpcp_rx_disgate = readl(base + 0x1c0148U);
+		ei->mpcp_rx_norgate = readl(base + 0x1c014cU);
+		ei->mpcp_rx_register = readl(base + 0x1c0150U);
+		ei->mpcp_tx_reg_req = readl(base + 0x1c01c0U);
+		ei->mpcp_tx_reg_ack = readl(base + 0x1c01c4U);
+		ei->mpcp_tx_report = readl(base + 0x1c01c8U);
+		ei->fec_ok_blocks = readl(base + 0x200904U);
+		ei->fec_corr_cwds = readl(base + 0x200908U);
+		ei->fec_uncorr_blks = readl(base + 0x20090cU);
+		ei->rx_crc32_errs = readl(base + 0x200088U);
+	} else if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+		u32 r4 = readl(base + 0x180004U);
+
+		ei->reg_state_reg = r4;
+		mask = (r4 >> 8) & 0xffU;
+		if (mask) {
+			llid_idx = (u8)__ffs(mask);
+			assigned = (u16)(readl(base + 0x180048U +
+					       (u32)llid_idx * 8U) & 0xffffU);
+		}
+		ei->dn_sync_reg = readl(base + 0x200804U);
+		ei->ds_sync = (ei->dn_sync_reg != 0U) ? 1U : 0U;
+		ei->los_reg = readl(base + 0x180034U);
+		ei->mpcp_rx_register = readl(base + 0x180148U);
+		ei->mpcp_rx_disgate = readl(base + 0x18014cU);
+		ei->mpcp_rx_norgate = readl(base + 0x180150U);
+		ei->mpcp_tx_reg_req = readl(base + 0x180154U);
+		ei->mpcp_tx_reg_ack = readl(base + 0x180158U);
+		ei->mpcp_tx_report = readl(base + 0x18015cU);
+		ei->fec_ok_blocks = readl(base + 0x200904U);
+		ei->fec_corr_cwds = readl(base + 0x200908U);
+		ei->fec_uncorr_blks = readl(base + 0x20090cU);
+		ei->rx_crc32_errs = readl(base + 0x200088U);
+	} else {
+		u32 r4 = readl(base + 0x180004U);
+
+		ei->reg_state_reg = r4;
+		mask = (r4 >> 8) & 0xffU;
+		if (mask) {
+			llid_idx = (u8)__ffs(mask);
+			assigned = (u16)(readl(base + 0x180048U +
+					       (u32)llid_idx * 8U) & 0xffffU);
+		}
+		ei->dn_sync_reg = readl(base + 0x180160U);
+		ei->ds_sync = (nnp_pon_serdes_hw_ready(pon) &&
+			       ((readl(pon->serdes_base + 0xe4U) & 0x3U) ==
+				BIT(1))) ? 1U : 0U;
+		ei->los_reg = readl(base + 0x0c4014U);
+		ei->mpcp_rx_register = readl(base + 0x180148U);
+		ei->mpcp_rx_disgate = readl(base + 0x18014cU);
+		ei->mpcp_rx_norgate = readl(base + 0x180150U);
+		ei->mpcp_tx_reg_req = readl(base + 0x180154U);
+		ei->mpcp_tx_reg_ack = readl(base + 0x180158U);
+		ei->mpcp_tx_report = readl(base + 0x18015cU);
+	}
+
+	ei->llid_idx = llid_idx;
+	ei->registered = mask ? 1U : 0U;
+	ei->assigned_llid = mask ? assigned : 0xffffU;
+}
+
 void nnp_pon_hw_apply_credentials(struct nnp_pon_ctx *pon)
 {
 	unsigned int i;
 
 	if (!pon || !pon->pon_base)
 		return;
+
+	if (nnp_pon_mode_is_epon(pon->pon_mode)) {
+		if (pon->ndev)
+			nnp_pon_epon_write_mac(pon, pon->pon_mode, 0U,
+					       pon->ndev->dev_addr);
+		return;
+	}
 
 	if (pon->pon_mode == NNP_PON_MODE_GPON) {
 		bool allow_sn = !pon->disabled && !pon->emergency_stop &&
@@ -1186,6 +1950,11 @@ void nnp_pon_stop_laser(struct nnp_pon_ctx *pon)
 				nnp_pon_hw_set_upstream(pon, false);
 				writel(readl(pon->pon_base + 0x58400U) & ~BIT(0),
 				       pon->pon_base + 0x58400U);
+			} else if (nnp_pon_mode_is_epon(pon->pon_mode)) {
+				nnp_pon_epon_set_connect_locked(pon, false);
+				pon->epon_silence_until = 0;
+				pon->epon_assigned_llid = 0xffffU;
+				pon->epon_churning_active = false;
 			}
 		}
 	}
@@ -1229,6 +1998,15 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 	from_epon = runtime_reinit && nnp_pon_mode_is_epon(prev_mode);
 	WRITE_ONCE(pon->mac_initialized, false);
 	writel(0xffffffffU, pon->pon_base + NNP_PON_TOP_INT_MASK);
+	if (from_epon) {
+		nnp_pon_epon_set_connect_locked(pon, false);
+		if (!nnp_pon_mode_is_epon(mode)) {
+			nnp_epon_usch_quiesce(pon->core, 0U, false);
+			nnp_uopc_configure_for_pon_mode(
+				pon->core, false,
+				mode == NNP_PON_MODE_XGSPON);
+		}
+	}
 	nnp_pon_clk_enable(pon);
 
 	if (!pon->orig_top_saved) {
@@ -1447,6 +2225,8 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 		writel(0x010U, pon->pon_base + 0x80004U);
 		writel(0x1ffU, pon->pon_base + 0x80000U);
 		pon->hw_eqd = 0U;
+	} else if (nnp_pon_mode_is_epon(mode)) {
+		nnp_pon_epon_hw_init_locked(pon, mode);
 	} else {
 		writel(readl(pon->pon_base + NNP_PON_TOP_CLK_GATE24) &
 		       ~(BIT(16) | BIT(0)),
@@ -1465,6 +2245,10 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 			writel(r7c | BIT(0), nppt + 0x2007cU);
 			writel((mode == NNP_PON_MODE_10GEPON_SYM) ? 1U : 0U,
 			       nppt + 0x20080U);
+			nnp_uopc_configure_for_pon_mode(
+				pon->core, true,
+				mode == NNP_PON_MODE_10GEPON_SYM);
+			nnp_epon_usch_quiesce(pon->core, 0U, false);
 		} else {
 			writel(r7c & ~BIT(0), nppt + 0x2007cU);
 			writel(0U, nppt + 0x20080U);
@@ -1485,8 +2269,10 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 	(void)nnp_pon_omci_sec_install_ik(&pon->omci_sec,
 					  pon->ploam_fsm.pri_keys.omci_ik,
 					  NNP_PON_IK_IMMEDIATE);
-	pon->onu_state = pon->ploam_fsm.onu_state;
-	pon->onu_id = pon->ploam_fsm.onu_id;
+	pon->onu_state = nnp_pon_mode_is_epon(mode) ? 1U :
+			 pon->ploam_fsm.onu_state;
+	pon->onu_id = nnp_pon_mode_is_epon(mode) ? 0x3ffU :
+		      pon->ploam_fsm.onu_id;
 	pon->omcc_gem_id = NNP_PON_OMCC_DEFAULT_GEM;
 	pon->gpon_omcc_port = 0xffffU;
 	pon->omci_configured_onu_id = 0xffffU;
@@ -1511,6 +2297,17 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 		nnp_pon_hw_apply_credentials(pon);
 		if (!pon->disabled)
 			writel(~(u32)BIT(0), pon->pon_base + NNP_PON_TOP_INT_MASK);
+	} else if (nnp_pon_mode_is_epon(mode)) {
+		pon->epon_recov_stage = 0U;
+		pon->epon_recov_paused = false;
+		nnp_pon_hw_apply_credentials(pon);
+		if (!pon->disabled && !pon->emergency_stop) {
+			nnp_pon_set_tx_power(pon, true);
+			if (!pon->defer_tx_until_configured ||
+			    nnp_pon_activation_allowed(pon))
+				nnp_pon_epon_set_connect_locked(pon, true);
+		}
+		nnp_pon_epon_apply_irq_mask(pon);
 	}
 	if (!pon->disabled && !pon->emergency_stop) {
 		if (mode == NNP_PON_MODE_GPON && nnp_pon_activation_allowed(pon))
@@ -2321,6 +3118,307 @@ static void nnp_pon_poll_gpon_locked(struct nnp_pon_ctx *pon)
 	}
 }
 
+static void nnp_pon_poll_epon_locked(struct nnp_pon_ctx *pon)
+{
+	void __iomem *base;
+	unsigned long flags, now;
+	u32 rx_stat = 0U, ev = 0U, al = 0U, mask, llid_reg_off;
+	bool epon_dereg_seen, opt_ok;
+	u8 mode;
+
+	if (!pon || !pon->pon_base || !pon->mac_initialized ||
+	    !nnp_pon_mode_is_epon(pon->pon_mode))
+		return;
+
+	base = pon->pon_base;
+	mode = pon->pon_mode;
+	now = jiffies;
+	if (!now)
+		now = 1UL;
+
+	if (nnp_pon_serdes_hw_ready(pon)) {
+		rx_stat = readl(pon->serdes_base + 0xe4U);
+		nnp_pon_check_xgpon_apd(pon, rx_stat);
+	}
+	opt_ok = ((rx_stat & 0x3U) == BIT(1));
+
+	/* If deferred activation just became allowed, bring EPON connect up */
+	if (!pon->epon_connected && !pon->disabled && !pon->emergency_stop &&
+	    !pon->epon_silence_until &&
+	    (!pon->defer_tx_until_configured ||
+	     nnp_pon_activation_allowed(pon))) {
+		nnp_pon_set_tx_power(pon, true);
+		nnp_pon_epon_set_connect_locked(pon, true);
+	}
+
+	/* Read & clear R2C interrupt/alarm status registers */
+	if (mode == NNP_PON_MODE_10GEPON_SYM) {
+		llid_reg_off = 0x1c0008U;
+		ev = readl(base + 0x1c000cU);
+		al = readl(base + 0x1c0010U);
+		(void)readl(base + 0x200a04U);
+		(void)readl(base + 0x200a08U);
+		if (al & BIT(2)) {
+			pon->epon_eop_err_total++;
+			pon->epon_eop_err_wedged = true;
+			if (++pon->epon_eop_err_cnt > 100U)
+				writel(readl(base + 0x1c0018U) | BIT(2),
+				       base + 0x1c0018U);
+		}
+	} else if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+		u32 lt;
+
+		llid_reg_off = 0x180004U;
+		ev = readl(base + 0x18000cU);
+		al = readl(base + 0x180010U);
+		(void)readl(base + 0x200204U);
+		(void)readl(base + 0x200200U);
+		if (al & BIT(2)) {
+			pon->epon_eop_err_cnt++;
+			pon->epon_eop_err_total++;
+			pon->epon_eop_err_wedged = true;
+		}
+		if (ev & 0xffU) {
+			u32 st = readl(base + 0x180024U) & 0xffffU;
+
+			writel(st + 1U, base + 0x180368U);
+		}
+		lt = readl(base + 0x180044U);
+		if (((lt >> 16) & 0xffU) > 0x20U ||
+		    ((lt >> 24) & 0xffU) > 0x20U)
+			writel(0x2020U, base + 0x180044U);
+	} else {
+		llid_reg_off = 0x180004U;
+		ev = readl(base + 0x18000cU);
+		al = readl(base + 0x180010U);
+		(void)readl(base + 0x180360U);
+		(void)readl(base + 0x180364U);
+		if (al & BIT(2)) {
+			pon->epon_eop_err_cnt++;
+			pon->epon_eop_err_total++;
+			pon->epon_eop_err_wedged = true;
+		}
+	}
+
+	epon_dereg_seen = !!(ev & 0x00ff0000U);
+	if (epon_dereg_seen)
+		pon->epon_mpcp_dereg_cnt++;
+
+	if ((ev & 0x0000ff00U) && !pon->epon_silence_until) {
+		unsigned long until = now + 60UL * HZ;
+
+		if (!until)
+			until = 1UL;
+		pon->epon_mpcp_nack_cnt++;
+		writel(readl(base + llid_reg_off) & ~BIT(0),
+		       base + llid_reg_off);
+		pon->epon_silence_until = until;
+	}
+
+	if (pon->epon_silence_until &&
+	    time_after_eq(now, pon->epon_silence_until)) {
+		pon->epon_silence_until = 0;
+		if (!pon->disabled && !pon->emergency_stop) {
+			pon->epon_recov_stage = 0U;
+			pon->epon_recov_paused = false;
+			(void)nnp_pon_epon_soft_reset_locked(pon);
+			return;
+		}
+	}
+
+	mask = (!pon->emergency_stop && !pon->epon_silence_until) ?
+	       ((readl(base + llid_reg_off) >> 8) & 0xffU) : 0U;
+
+	if (mode == NNP_PON_MODE_10GEPON_ASYM && !mask && (al & BIT(0)))
+		writel(0x50U, base + 0x180368U);
+
+	if (mask != 0U) {
+		u8 llid_idx = (u8)__ffs(mask);
+		u32 mac_reg0 = (mode == NNP_PON_MODE_10GEPON_SYM) ?
+			       (0x1c0080U + (u32)llid_idx * 8U) :
+			       (0x180048U + (u32)llid_idx * 8U);
+		u16 assigned_llid = (u16)(readl(base + mac_reg0) & 0xffffU);
+		u32 cur_reg_ack = readl(base +
+			((mode == NNP_PON_MODE_10GEPON_SYM) ?
+			 0x1c01c4U : 0x180158U));
+		bool rereg_seen = epon_dereg_seen ||
+			(pon->onu_state == 5U &&
+			 (cur_reg_ack != pon->epon_last_reg_ack ||
+			  assigned_llid != pon->epon_assigned_llid ||
+			  pon->epon_irq_offline));
+		bool need_online_sync;
+
+		pon->epon_last_reg_ack = cur_reg_ack;
+		if (rereg_seen && pon->onu_state == 5U) {
+			pon->epon_churning_active = false;
+			nnp_pon_epon_flush_ctrl_ring(pon);
+			if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+				nnp_epon_usch_quiesce(pon->core,
+						      pon->epon_llid_idx, true);
+				nnp_pon_epon_flush_offload(pon);
+				writel(1U, base + 0x180370U);
+				udelay(50);
+			} else {
+				nnp_pon_epon_flush_offload(pon);
+			}
+		}
+
+		need_online_sync = (pon->onu_state != 5U) || rereg_seen ||
+				   (pon->epon_llid_idx != llid_idx) ||
+				   (pon->epon_assigned_llid != assigned_llid);
+		if (need_online_sync) {
+			writel(0x000100c8U, base + 0x24U);
+			if (mode == NNP_PON_MODE_10GEPON_ASYM)
+				writel(0U, base + 0x180370U);
+			nnp_epon_usch_quiesce(pon->core, llid_idx, false);
+			pon->epon_irq_offline = false;
+			pon->epon_eop_err_wedged = false;
+			pon->epon_recov_stage = 0U;
+			pon->epon_recov_paused = false;
+			pon->epon_stall_since_jiffies = 0;
+
+			spin_lock_irqsave(&pon->lock, flags);
+			pon->epon_llid_idx = llid_idx;
+			pon->epon_assigned_llid = assigned_llid;
+			pon->service_ready =
+				(atomic_read(&pon->master_open) == 0);
+			spin_unlock_irqrestore(&pon->lock, flags);
+
+			nnp_pon_epon_set_state(pon, 5U, llid_idx);
+			nnp_pon_epon_sync_data_tx_locked(pon);
+		}
+		return;
+	}
+
+	/* Offline (mask == 0) */
+	if (pon->onu_state > 1U || pon->service_ready ||
+	    pon->data_tx_enabled || pon->epon_assigned_llid != 0xffffU) {
+		nnp_epon_usch_quiesce(pon->core, pon->epon_llid_idx, true);
+		nnp_pon_epon_flush_offload(pon);
+		if (mode == NNP_PON_MODE_10GEPON_ASYM) {
+			writel(1U, base + 0x180370U);
+			writel(0x50U, base + 0x180368U);
+		}
+		nnp_pon_epon_flush_ctrl_ring(pon);
+
+		spin_lock_irqsave(&pon->lock, flags);
+		pon->epon_assigned_llid = 0xffffU;
+		pon->epon_churning_active = false;
+		pon->service_ready = false;
+		pon->data_tx_enabled = false;
+		pon->active_data_meta4 = NNP_PON_TX_IDLE_META4;
+		spin_unlock_irqrestore(&pon->lock, flags);
+
+		nnp_pon_epon_set_state(pon, pon->emergency_stop ? 7U : 1U,
+				       0x3ffU);
+		nnp_pon_sync_carrier(pon);
+		nnp_pon_epon_snapshot_stall(pon, mode);
+	}
+
+	/* MPCP stall watchdog for 10G-Asym and 1G-EPON */
+	if ((mode == NNP_PON_MODE_10GEPON_ASYM || mode == NNP_PON_MODE_EPON) &&
+	    pon->epon_stall_recovery && opt_ok && pon->epon_connected &&
+	    !pon->disabled && !pon->epon_silence_until &&
+	    !pon->emergency_stop &&
+	    ((pon->ndev && netif_running(pon->ndev)) ||
+	     atomic_read(&pon->master_open) > 0)) {
+		bool ds_sync = (mode == NNP_PON_MODE_10GEPON_ASYM) ?
+			       (readl(base + 0x200804U) != 0U) : true;
+
+		if (ds_sync || pon->epon_eop_err_wedged) {
+			u32 rx_cnt = readl(base + 0x180160U);
+			u32 disgate = readl(base + 0x18014cU);
+			u32 reg_req = readl(base + 0x180154U);
+			bool reg_req_moved =
+				(reg_req != pon->epon_stall_last_reg_req);
+			bool disgate_active =
+				(disgate != pon->epon_stall_last_disgate);
+			bool rx_active =
+				(rx_cnt != pon->epon_stall_last_rx_cnt);
+
+			if (reg_req_moved) {
+				pon->epon_stall_last_reg_req = reg_req;
+				pon->epon_stall_last_disgate = disgate;
+				pon->epon_stall_last_rx_cnt = rx_cnt;
+				pon->epon_stall_since_jiffies = 0;
+				pon->epon_recov_stage = 0U;
+				pon->epon_recov_paused = false;
+			} else if (pon->epon_recov_paused) {
+				if (disgate_active || rx_active ||
+				    pon->epon_eop_err_wedged) {
+					pon->epon_recov_paused = false;
+					pon->epon_stall_since_jiffies = now;
+				}
+			} else {
+				bool reg_req_frozen = (reg_req != 0U);
+				bool disgate_no_req = (reg_req == 0U &&
+					(u32)(disgate - pon->epon_stall_last_disgate) > 5U);
+
+				if (reg_req_frozen || disgate_no_req ||
+				    pon->epon_eop_err_wedged) {
+					unsigned long wait_ms;
+
+					if (!pon->epon_stall_since_jiffies)
+						pon->epon_stall_since_jiffies = now;
+
+					if (pon->epon_recov_stage == 0U)
+						wait_ms = (disgate_no_req &&
+							   !pon->epon_eop_err_wedged) ?
+							  5000UL : 3000UL;
+					else if (pon->epon_recov_stage == 1U)
+						wait_ms = 3000UL;
+					else if (pon->epon_recov_stage == 2U)
+						wait_ms = 5000UL;
+					else if (pon->epon_recov_stage == 3U)
+						wait_ms = 15000UL;
+					else
+						wait_ms = 30000UL;
+
+					if (time_after_eq(now,
+					    pon->epon_stall_since_jiffies +
+					    msecs_to_jiffies(wait_ms))) {
+						if (pon->epon_recov_stage >= 4U &&
+						    !disgate_active && !rx_active &&
+						    !pon->epon_eop_err_wedged) {
+							pon->epon_recov_paused = true;
+							pon->epon_stall_last_disgate = disgate;
+							pon->epon_stall_last_rx_cnt = rx_cnt;
+						} else if (mode == NNP_PON_MODE_10GEPON_ASYM &&
+							   pon->epon_recov_stage == 0U &&
+							   !pon->epon_eop_err_wedged &&
+							   reg_req_frozen) {
+							writel(0U, base + 0x200880U);
+							udelay(100);
+							writel(0x50U, base + 0x180368U);
+							writel(1U, base + 0x200880U);
+							pon->epon_recov_stage = 1U;
+							pon->epon_l1_recov_cnt++;
+							pon->epon_stall_since_jiffies = now;
+						} else {
+							pon->epon_l2_recov_cnt++;
+							if (pon->epon_recov_stage < 4U)
+								pon->epon_recov_stage++;
+							(void)nnp_pon_epon_soft_reset_locked(pon);
+							return;
+						}
+					}
+				} else {
+					pon->epon_stall_since_jiffies = 0;
+				}
+			}
+		}
+	}
+
+	if (!pon->epon_silence_until && opt_ok &&
+	    (!pon->epon_next_rand_jiffies ||
+	     time_after_eq(now, pon->epon_next_rand_jiffies))) {
+		nnp_pon_epon_random_delay(pon, mode);
+		pon->epon_next_rand_jiffies = now + msecs_to_jiffies(200);
+		if (!pon->epon_next_rand_jiffies)
+			pon->epon_next_rand_jiffies = 1UL;
+	}
+}
+
 static void nnp_pon_poll_work_fn(struct work_struct *work)
 {
 	struct nnp_pon_ctx *pon =
@@ -2344,6 +3442,11 @@ static void nnp_pon_poll_work_fn(struct work_struct *work)
 			    pon->mac_initialized && pon->pon_base)
 				writel(~(u32)BIT(7),
 				       pon->pon_base + NNP_PON_TOP_INT_MASK);
+		} else if (nnp_pon_mode_is_epon(pon->pon_mode)) {
+			nnp_pon_poll_epon_locked(pon);
+			if (!READ_ONCE(pon->stopping) && !pon->disabled &&
+			    pon->mac_initialized && pon->pon_base)
+				nnp_pon_epon_apply_irq_mask(pon);
 		}
 	}
 	mutex_unlock(&pon->cfg_lock);
@@ -2380,13 +3483,33 @@ static int nnp_pon_ndo_stop(struct net_device *ndev)
 	return 0;
 }
 
+static int nnp_pon_ndo_set_mac_address(struct net_device *ndev, void *p)
+{
+	struct nnp_netdev_priv *np = netdev_priv(ndev);
+	struct nnp_priv *priv = np ? np->core : NULL;
+	struct nnp_pon_ctx *pon = priv ? READ_ONCE(priv->pon) : NULL;
+	int ret;
+
+	ret = eth_mac_addr(ndev, p);
+	if (ret)
+		return ret;
+	if (pon && !READ_ONCE(pon->stopping)) {
+		mutex_lock(&pon->cfg_lock);
+		if (pon->mac_initialized && nnp_pon_mode_is_epon(pon->pon_mode))
+			nnp_pon_epon_write_mac(pon, pon->pon_mode, 0U,
+					       ndev->dev_addr);
+		mutex_unlock(&pon->cfg_lock);
+	}
+	return 0;
+}
+
 static const struct net_device_ops nnp_pon_netdev_ops = {
 	.ndo_open		= nnp_pon_ndo_open,
 	.ndo_stop		= nnp_pon_ndo_stop,
 	.ndo_start_xmit		= nnp_netdev_xmit,
 	.ndo_features_check	= nnp_features_check,
 	.ndo_get_stats64	= dev_get_tstats64,
-	.ndo_set_mac_address	= eth_mac_addr,
+	.ndo_set_mac_address	= nnp_pon_ndo_set_mac_address,
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_setup_tc		= nnp_ndo_setup_tc,
 };
@@ -2408,6 +3531,10 @@ static irqreturn_t nnp_pon_irq_handler(int irq, void *data)
 		return IRQ_NONE;
 	}
 	pon->irq_cnt++;
+	if (pon->pon_mode == NNP_PON_MODE_10GEPON_ASYM &&
+	    (active & BIT(8)) && pon->onu_state == 5U &&
+	    !((readl(pon->pon_base + 0x180004U) >> 8) & 0xffU))
+		pon->epon_irq_offline = true;
 	writel(msk | active, pon->pon_base + NNP_PON_TOP_INT_MASK);
 	writel(active, pon->pon_base + NNP_PON_TOP_INT_STATUS);
 	spin_unlock_irqrestore(&pon->lock, flags);
@@ -2444,6 +3571,9 @@ void nnp_pon_quiesce(struct nnp_pon_ctx *pon)
 		writel(0x00000000U, pon->pon_base + NNP_PON_LP_CTRL);
 		if (pon->mac_initialized && pon->pon_mode == NNP_PON_MODE_GPON)
 			nnp_pon_gpon_set_tx_enable(pon, false);
+		else if (pon->mac_initialized &&
+			 nnp_pon_mode_is_epon(pon->pon_mode))
+			nnp_pon_epon_set_connect_locked(pon, false);
 		WRITE_ONCE(pon->mac_initialized, false);
 		if (pon->orig_top_saved) {
 			writel(pon->orig_pon_top_20,
@@ -3230,6 +4360,8 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	np->is_pon_port = true;
 
 	pon->ndev = ndev;
+	pon->epon_stall_recovery = true;
+	pon->epon_assigned_llid = 0xffffU;
 	priv->pon_hw_port = pon_hw_port;
 	priv->pon_is_epon = nnp_pon_mode_is_epon(pon->pon_mode);
 	priv->pon_has_vlan_rewrite = false;
