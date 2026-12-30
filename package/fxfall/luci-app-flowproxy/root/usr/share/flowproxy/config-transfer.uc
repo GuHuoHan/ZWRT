@@ -83,7 +83,7 @@ function validate_expression(value) {
 
 function validate_http_url(url) {
 	return type(url) == 'string' && length(url) <= 512 &&
-		match(url, /^https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!$&()*+,;=%-]+$/) != null;
+		match(url, /^https?:\/\/(\]|[A-Za-z0-9._~:\/?#[@!$&()*+,;=%-])+$/) != null;
 }
 
 function normalize_legacy_global(options) {
