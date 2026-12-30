@@ -42,6 +42,21 @@ jobs:
         run: |
           sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
 
+      - name: Restore prebuilt LLVM BPF toolchain
+        run: |
+          if [ -f llvm-bpf/.llvm-version ]; then
+            echo "llvm-bpf already present: $(cat llvm-bpf/.llvm-version)"
+            exit 0
+          fi
+          URL="https://github.com/GuHuoHan/ZWRT/releases/download/llvm-bpf-21.1.6/llvm-bpf-21.1.6-linux-x86_64.tar.zst"
+          if curl -fsSL --retry 3 --retry-delay 5 -o /tmp/llvm-bpf.tar.zst "$URL"; then
+            mkdir -p llvm-bpf
+            tar --zstd -xf /tmp/llvm-bpf.tar.zst -C llvm-bpf --strip-components=1
+            echo "restored prebuilt llvm-bpf: $(cat llvm-bpf/.llvm-version)"
+          else
+            echo "prebuilt cache unavailable; llvm-bpf will be built from source"
+          fi
+
       - name: Configure target and packages
         run: |
           cat > .config <<'CFG'
@@ -92,6 +107,8 @@ jobs:
           make defconfig
           echo '--- target check ---'
           grep '^CONFIG_TARGET_zte' .config || true
+          echo '--- LLVM config check ---'
+          grep -E '^CONFIG_(USE_LLVM|BPF_TOOLCHAIN)' .config || true
 
       - name: Download sources
         run: make download -j$(nproc)
