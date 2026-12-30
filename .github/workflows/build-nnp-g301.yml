@@ -89,12 +89,11 @@ jobs:
           CONFIG_PACKAGE_zte-loopd=y
           CONFIG_PACKAGE_mcfast=y
           CFG
+          echo 'CONFIG_DEVEL=y' >> .config
+          echo 'CONFIG_BPF_TOOLCHAIN_HOST=y' >> .config
           sed -i 's/^          //' .config
           cp .config .config.requested
           make defconfig
-          sed -i 's/^CONFIG_BPF_TOOLCHAIN_BUILD_LLVM=y$/# CONFIG_BPF_TOOLCHAIN_BUILD_LLVM is not set/' .config
-          echo 'CONFIG_BPF_TOOLCHAIN_HOST=y' >> .config
-          make olddefconfig
           echo '--- BPF config check ---'
           grep -E '^CONFIG_(USE_LLVM|BPF_TOOLCHAIN)' .config
 
