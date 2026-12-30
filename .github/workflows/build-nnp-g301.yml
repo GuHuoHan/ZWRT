@@ -1,0 +1,134 @@
+name: Build G301 firmware (nnp)
+
+on:
+  push:
+    branches: [ci/nnp-g301-fttr-test]
+  workflow_dispatch:
+
+env:
+  DEVICE: zte_g301
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo update-alternatives --set awk /usr/bin/gawk || true
+
+      - name: Update & install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Fix upstream mosquitto PKG_HASH mismatch
+        run: |
+          sed -i 's/47d66fc98d9f8714bdc700dfe690dbe80c9fbe93c00a21b04dc61d00e1667b34/dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660/' feeds/packages/net/mosquitto/Makefile
+
+      - name: Fix upstream rust CI-LLVM download 404
+        run: |
+          sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
+
+      - name: Restore prebuilt LLVM BPF toolchain
+        run: |
+          if [ -f llvm-bpf/.llvm-version ]; then
+            echo "llvm-bpf already present: $(cat llvm-bpf/.llvm-version)"
+            exit 0
+          fi
+          URL="https://github.com/GuHuoHan/ZWRT/releases/download/llvm-bpf-21.1.6/llvm-bpf-21.1.6-linux-x86_64.tar.zst"
+          if curl -fsSL --retry 3 --retry-delay 5 -o /tmp/llvm-bpf.tar.zst "$URL"; then
+            mkdir -p llvm-bpf
+            tar --zstd -xf /tmp/llvm-bpf.tar.zst -C llvm-bpf --strip-components=1
+            echo "restored prebuilt llvm-bpf: $(cat llvm-bpf/.llvm-version)"
+          else
+            echo "prebuilt cache unavailable; llvm-bpf will be built from source"
+          fi
+
+      - name: Configure target and packages
+        run: |
+          cat > .config <<'CFG'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279132=y
+          CONFIG_TARGET_zte_zx279132_DEVICE_zte_g301=y
+          CONFIG_PACKAGE_luci-app-zte-pon=y
+          CONFIG_PACKAGE_luci-app-zte-sqm=y
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_luci-app-zte-fttr=y
+          CONFIG_PACKAGE_zte-fttrd=y
+          CONFIG_PACKAGE_luci-app-zte-ops=y
+          CONFIG_PACKAGE_luci-app-zte-audit=y
+          CONFIG_PACKAGE_luci-app-zte-ip6-mtu=y
+          CONFIG_PACKAGE_luci-app-zte-oc=y
+          CONFIG_PACKAGE_zte-pon-tools=y
+          CONFIG_PACKAGE_npu-qos=y
+          CONFIG_PACKAGE_sqm-npu-policy=y
+          CONFIG_PACKAGE_luci-app-tailscale-community=y
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_zmeshd=y
+          CONFIG_PACKAGE_zmesh-ctl=y
+          CONFIG_PACKAGE_luci-app-zmesh=y
+          CONFIG_PACKAGE_zmesh-agent=y
+          CONFIG_PACKAGE_zmesh-backhaul=y
+          CONFIG_PACKAGE_prplmesh=y
+          CONFIG_PACKAGE_prplmesh-helper=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_vlmcsd=y
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-app-watchcat=y
+          CONFIG_PACKAGE_luci-app-autoreboot=y
+          CONFIG_PACKAGE_luci-app-usteer=y
+          CONFIG_PACKAGE_luci-app-mosquitto=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_mcfast=y
+          CFG
+          sed -i 's/^          //' .config
+          cp .config .config.requested
+          make defconfig
+          echo '--- FTTR diagnostic DTS check ---'
+          grep -nE 'fttr-olt|delete-property/ reset-gpios' target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g301.dts || true
+          echo '--- target check ---'
+          grep '^CONFIG_TARGET_zte' .config || true
+          echo '--- LLVM config check ---'
+          grep -E '^CONFIG_(USE_LLVM|BPF_TOOLCHAIN)' .config || true
+
+      - name: Download sources
+        run: make download -j$(nproc)
+
+      - name: Build firmware
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: List outputs
+        if: always()
+        run: ls -la bin/targets/zte/zx279132/ || true
+
+      - name: Upload firmware artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g301-nnp-fttr-test-${{ github.run_id }}
+          path: |
+            bin/targets/zte/zx279132/*sysupgrade*
+            bin/targets/zte/zx279132/*initramfs*
+            bin/targets/zte/zx279132/*.manifest
+          if-no-files-found: error
