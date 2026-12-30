@@ -1,19 +1,24 @@
 'use strict';
 /*
- * Host harness for the slave web address in luci.zte_fttr.
+ * Host harness for the slave web address and ZX279132 FPGA RPCs in luci.zte_fttr.
  * Run by tests/test_fttr_web.sh (stub with fixture paths, fake bus_call and
  * the helpers exported in global.__t).
  *
- *   ucode tests/test_fttr_web.uc <stub luci.zte_fttr> <fixture dir> <writable config dir>
+ *   ucode tests/test_fttr_web.uc <stub luci.zte_fttr> <fixture dir> <writable config dir> <tmp dir>
  */
 import { cursor } from 'uci';
-import { readfile } from 'fs';
+import { readfile, writefile, symlink, lstat, unlink } from 'fs';
 
 const dir = ARGV[1];
+const tmpdir = ARGV[3];
+const sysdir = `${tmpdir}/sysfs`;
+const stage_path = `${tmpdir}/stage_fpga.bin`;
 const fttr = json(readfile(`${dir}/fttr_status.json`));
+let daemon_active = true;
+
 global.__confdir = `${dir}/config`;
 global.__fake_bus = function(obj, method) {
-	return (obj == 'zte.fttr' && method == 'status') ? fttr : null;
+	return (daemon_active && obj == 'zte.fttr' && method == 'status') ? fttr : null;
 };
 global.system = function() { return 0; };
 
@@ -61,8 +66,10 @@ for (let x in so.slaves)
 	if (x.sn == 'TSTA00000003')
 		check('mgmt unreachable', x.web.ip, '');
 
-/* get_dashboard: every live ONU row carries web */
+/* get_dashboard on 133 baseline: olt_chip == ZX279201, every live ONU row carries web */
 const d = t.methods.get_dashboard.call({ args: {} });
+check('133 default olt_chip', d.olt.olt_chip, 'ZX279201');
+check('133 default is_fpga132', d.olt.is_fpga132, false);
 const o = {};
 for (let x in d.onus)
 	o[x.sn] = x;
@@ -81,7 +88,62 @@ check('up config default', d.config.hw_upstream, true);
 check('up active', d.olt.hw_upstream_active, false);
 check('up error', d.olt.hw_upstream_error, 'held');
 
+/* Non-132 platform must reject activate_fpga_firmware and clean stage file */
+writefile(stage_path, 'dummy');
+const non132 = t.methods.activate_fpga_firmware.call({ args: { payload: { target: 'auto' } } });
+check('non-132 activate rejected', non132.ok, false);
+check('non-132 stage unlinked', lstat(stage_path), null);
+
+/* ZX279132 FPGA sysfs standby fallback even when daemon is stopped */
+daemon_active = false;
+writefile(`${sysdir}/olt_type`, 'zx279132-fpga\n');
+writefile(`${sysdir}/fpga_state`, 'missing_bitstream\n');
+writefile(`${sysdir}/fpga_vendor`, 'none\n');
+writefile(`${sysdir}/fpga_version`, '0x00000000\n');
+writefile(`${sysdir}/fpga_uid`, '000000000000000000000000\n');
+
+const d132_standby = t.methods.get_dashboard.call({ args: {} });
+check('132 standby is_fpga132', d132_standby.olt.is_fpga132, true);
+check('132 standby olt_chip', d132_standby.olt.olt_chip, 'ZX279132-FPGA');
+check('132 standby fpga_state', d132_standby.olt.fpga_state, 'missing_bitstream');
+check('132 standby temp_valid', d132_standby.olt.fpga_temp_valid, false);
+
+/* Security gate 1: invalid target parameter */
+writefile(stage_path, 'x');
+const bad_tgt = t.methods.activate_fpga_firmware.call({ args: { payload: { target: '../evil.bin' } } });
+check('132 bad target rejected', bad_tgt.ok, false);
+check('132 bad target unlinked', lstat(stage_path), null);
+
+/* Security gate 2: symlink at stage_path rejected */
+writefile(`${tmpdir}/real.bin`, sprintf('%065536d', 0));
+symlink(`${tmpdir}/real.bin`, stage_path);
+const sym_res = t.methods.activate_fpga_firmware.call({ args: { payload: { target: 'auto' } } });
+check('132 symlink rejected', sym_res.ok, false);
+check('132 symlink unlinked', lstat(stage_path), null);
+unlink(`${tmpdir}/real.bin`);
+
+/* Security gate 3: undersized (< 64 KiB) file rejected */
+writefile(stage_path, 'too-short');
+const small_res = t.methods.activate_fpga_firmware.call({ args: { payload: { target: 'auto' } } });
+check('132 undersized rejected', small_res.ok, false);
+check('132 undersized unlinked', lstat(stage_path), null);
+
+/* Valid >= 64 KiB bitstream activation -> updates sysfs & cleans stage_path */
+let chunk64 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+for (let i = 0; i < 10; i++)
+	chunk64 = chunk64 + chunk64; /* 64 KiB */
+writefile(stage_path, chunk64);
+const ok_res = t.methods.activate_fpga_firmware.call({ args: { payload: { target: 'fpga_firmware_zg.bin' } } });
+check('132 valid activate ok', ok_res.ok, true);
+check('132 valid activate state', ok_res.fpga_state, 'ready');
+check('132 valid activate vendor', ok_res.fpga_vendor, 'pango');
+check('132 valid activate version', ok_res.fpga_version, '0x20230703');
+check('132 valid activate temp_valid', ok_res.fpga_temp_valid, true);
+check('132 valid activate temp_c', ok_res.fpga_temp_c, 48.5);
+check('132 valid stage unlinked', lstat(stage_path), null);
+
 /* get_mgmt_leases still lists the management leases */
+daemon_active = true;
 const ml = t.methods.get_mgmt_leases.call({ args: {} });
 check('mgmt leases', join(',', map(ml.leases, (l) => l.ip)), '198.51.100.20,198.51.100.30');
 check('mgmt slaves', length(ml.slaves), 8);

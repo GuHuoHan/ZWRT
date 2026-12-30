@@ -6,6 +6,7 @@ STOP=12
 USE_PROCD=1
 
 LOCK_DIR="/var/lock/zte-fttr.lock"
+FPGA132_SYSFS="/sys/class/misc/peripheral/device"
 
 fttr_lock() {
 	local i=0
@@ -28,6 +29,13 @@ fttr_hw_present() {
 	return 1
 }
 
+fttr_is_fpga132() {
+	[ "$(cat "$FPGA132_SYSFS/olt_type" 2>/dev/null)" = "zx279132-fpga" ] && return 0
+	[ -e /sys/firmware/devicetree/base/soc/spi@14f05000/fpga-olt@0/compatible ] && return 0
+	[ -e /proc/device-tree/soc/spi@14f05000/fpga-olt@0/compatible ] && return 0
+	return 1
+}
+
 fttr_miniolt_power_path() {
 	local p
 	for p in /sys/bus/spi/devices/*/miniolt_power; do
@@ -39,6 +47,7 @@ fttr_miniolt_power_path() {
 fttr_set_miniolt_power() {
 	local want="$1"
 	local p cur
+	fttr_is_fpga132 && return 0
 	p="$(fttr_miniolt_power_path)" || {
 		logger -t zte-fttrd -p daemon.warn "miniolt_power sysfs node not found; skipping power=$want"
 		return 0
@@ -65,12 +74,13 @@ fttr_mgmt_sync() {
 }
 
 fttr_quiesce_hw() {
-	local p cur
+	local p cur fpga_st
 	p="$(fttr_miniolt_power_path || true)"
 	cur="0"
 	[ -n "$p" ] && cur="$(cat "$p" 2>/dev/null || echo 0)"
+	fpga_st="$(cat "$FPGA132_SYSFS/fpga_state" 2>/dev/null || echo "")"
 
-	if [ "$cur" = "1" ] && [ -x /usr/sbin/zte-fttrd ]; then
+	if { [ "$cur" = "1" ] || [ "$fpga_st" = "ready" ]; } && [ -x /usr/sbin/zte-fttrd ]; then
 		/usr/sbin/zte-fttrd --stop-hw >/dev/null 2>&1 || true
 	fi
 	fttr_set_kdat_enable 0
@@ -79,6 +89,7 @@ fttr_quiesce_hw() {
 	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt down >/dev/null 2>&1 || true
 	fttr_set_miniolt_power 0 || true
 	[ -w /sys/class/leds/green:fttr/brightness ] && printf '0' > /sys/class/leds/green:fttr/brightness 2>/dev/null || true
+	[ -w /sys/class/leds/green:olt/brightness ] && printf '0' > /sys/class/leds/green:olt/brightness 2>/dev/null || true
 }
 
 start_service() {
@@ -97,6 +108,9 @@ start_service() {
 	fi
 
 	fttr_lock
+	if fttr_is_fpga132 && [ -x /usr/libexec/zte-fttr-fw-extract ]; then
+		/usr/libexec/zte-fttr-fw-extract --auto >/dev/null 2>&1 || true
+	fi
 	if ! fttr_set_miniolt_power 1; then
 		logger -t zte-fttrd -p daemon.err "miniolt_power=1 failed; aborting FTTR start"
 		fttr_unlock

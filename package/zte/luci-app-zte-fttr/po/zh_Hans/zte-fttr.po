@@ -1,0 +1,34 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "FTTR Optical Mesh"
+msgstr "FTTR 全光组网"
+
+msgid "Optical Topology & Sub-ONUs"
+msgstr "全光拓扑与从光猫"
+
+msgid "Provisioning & Access Control"
+msgstr "配置与准入"
+
+msgid "BOSA Optical Diagnostics"
+msgstr "BOSA 光链路诊断"
+
+msgid "ZX279132 FPGA Bitstream Activation"
+msgstr "ZX279132 原厂 FPGA 固件导入与热激活"
+
+msgid "Bitstream Target Slot"
+msgstr "目标固件槽位"
+
+msgid "Auto-detect Vendor (Xilinx 7-Series / Pango PG2L100H)"
+msgstr "自动识别厂商（Xilinx 7 系列 / 紫光同创 PG2L100H）"
+
+msgid "OEM FPGA Bitstream (.bin)"
+msgstr "原厂 FPGA 比特流文件 (.bin)"
+
+msgid "Upload & Hot-Activate"
+msgstr "上传并热激活"
+
+msgid "Cancel"
+msgstr "取消"

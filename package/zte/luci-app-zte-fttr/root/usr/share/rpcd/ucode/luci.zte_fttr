@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 
-import { readfile, access, popen } from 'fs';
+import { readfile, access, popen, lstat, unlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 let _ubus = null;
 let _pon_cache = null;
 let _pon_cache_ts = 0;
+
+const PERIPH_SYSFS_DIR = '/sys/class/misc/peripheral/device';
+const FPGA_STAGE_PATH = '/tmp/zte_fttr_fpga.bin';
+const FPGA_EXTRACT_BIN = '/usr/libexec/zte-fttr-fw-extract';
+const FPGA_TARGETS = [ 'auto', 'fpga_firmware.bin', 'fpga_firmware_zg.bin', 'fpga_firmware_zg_5.bin' ];
+const FPGA_MIN_BYTES = 65536;
+const FPGA_MAX_BYTES = 16777216;
 
 function bus() {
 	if (!_ubus)
@@ -46,6 +53,11 @@ function mono_time() {
 function has_companion_fttr_dt() {
 	return !!(access('/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr') ||
 		  access('/proc/device-tree/soc/ethernet@19000000/zte,companion-fttr'));
+}
+
+function has_fpga132_dt() {
+	return !!(access('/sys/firmware/devicetree/base/soc/spi@14e04000/fpga-olt@0') ||
+		  access('/proc/device-tree/soc/spi@14e04000/fpga-olt@0'));
 }
 
 function has_pon_dual_bob() {
@@ -106,6 +118,63 @@ function clean_ascii(s, max_len) {
 function read_int(path) {
 	const v = trim(readfile(path) || '');
 	return match(v, /^-?[0-9]+$/) ? +v : 0;
+}
+
+/*
+ * Query ZX279132 FPGA OLT identity & telemetry from daemon (when running)
+ * with direct kernel sysfs fallback (so stopped/standby state on 132 never
+ * masquerades as ZX279201).
+ */
+function query_fpga_sysfs(daemon) {
+	const sys_type = clean_ascii(readfile(`${PERIPH_SYSFS_DIR}/olt_type`) || '', 32);
+	const is_fpga132 = (sys_type == 'zx279132-fpga') ||
+			   (daemon?.olt_chip == 'ZX279132-FPGA') ||
+			   has_fpga132_dt();
+	if (!is_fpga132) {
+		return {
+			is_fpga132: false,
+			olt_chip: 'ZX279201',
+			fpga_state: null,
+			fpga_vendor: null,
+			fpga_version: null,
+			fpga_uid: null,
+			fpga_temp_valid: false,
+			fpga_temp_c: null
+		};
+	}
+
+	const state = clean_ascii(daemon?.fpga_state || readfile(`${PERIPH_SYSFS_DIR}/fpga_state`) || 'missing_bitstream', 32);
+	const vendor = clean_ascii(daemon?.fpga_vendor || readfile(`${PERIPH_SYSFS_DIR}/fpga_vendor`) || 'none', 24);
+	const version = clean_ascii(daemon?.fpga_version || readfile(`${PERIPH_SYSFS_DIR}/fpga_version`) || '0x00000000', 16);
+	const uid = clean_ascii(daemon?.fpga_uid || readfile(`${PERIPH_SYSFS_DIR}/fpga_uid`) || '', 32);
+
+	let temp_valid = false;
+	let temp_c = null;
+	if (daemon?.fpga_temp_valid != null) {
+		temp_valid = !!daemon.fpga_temp_valid;
+		if (temp_valid && daemon.fpga_temp_c != null)
+			temp_c = +daemon.fpga_temp_c;
+	} else if (state == 'ready') {
+		const raw_mc = trim(readfile(`${PERIPH_SYSFS_DIR}/fpga_temp_mc`) || '');
+		if (match(raw_mc, /^-?[0-9]+$/)) {
+			const mc = +raw_mc;
+			if (mc > -55000 && mc < 150000) {
+				temp_valid = true;
+				temp_c = mc / 1000.0;
+			}
+		}
+	}
+
+	return {
+		is_fpga132: true,
+		olt_chip: 'ZX279132-FPGA',
+		fpga_state: state,
+		fpga_vendor: vendor,
+		fpga_version: version,
+		fpga_uid: uid,
+		fpga_temp_valid: temp_valid,
+		fpga_temp_c: temp_c
+	};
 }
 
 function valid_sn(sn) {
@@ -624,6 +693,7 @@ const methods = {
 			const uci = cursor();
 			/* Strictly check companion-fttr DT node or fttr0 netdev, NOT /dev/peripheral (fixes R19-BUG-03) */
 			const hw_supported = has_companion_fttr_dt() ||
+				has_fpga132_dt() ||
 				!!access('/sys/class/net/fttr0');
 
 			uci.load('zte_fttr');
@@ -664,6 +734,7 @@ const methods = {
 			});
 
 			const daemon = cfg.enabled ? bus_call('zte.fttr', 'status') : null;
+			const fpga = query_fpga_sysfs(daemon);
 			const onus = [];
 			const seen = {};
 
@@ -749,16 +820,24 @@ const methods = {
 			return {
 				supported: hw_supported,
 				service_running: type(daemon) == 'object',
-				board_model: trim(readfile('/tmp/sysinfo/model') || 'ZTE ZXHN G7615AV5'),
+				board_model: trim(readfile('/tmp/sysinfo/model') || (fpga.is_fpga132 ? 'ZTE ZXHN G7615' : 'ZTE ZXHN G7615AV5')),
 				config: cfg,
 				upstream_pon: query_upstream_pon(uci),
 				mgmt: mgmt,
 				datapath: query_fttr_bridge(uci),
 				olt: {
+					is_fpga132: fpga.is_fpga132,
+					olt_chip: fpga.olt_chip,
+					fpga_state: fpga.fpga_state,
+					fpga_vendor: fpga.fpga_vendor,
+					fpga_version: fpga.fpga_version,
+					fpga_uid: fpga.fpga_uid,
+					fpga_temp_valid: fpga.fpga_temp_valid,
+					fpga_temp_c: fpga.fpga_temp_c,
 					hw_ready: !!daemon?.hw_ready,
 					laser_on: !!daemon?.laser_on,
 					calibrated: !!daemon?.calibrated,
-					cal_crc32: daemon?.cal_crc32 ? sprintf('0x%08x', daemon.cal_crc32) : '--',
+					cal_crc32: (type(daemon?.cal_crc32) == 'int' && daemon.cal_crc32 != 0) ? sprintf('0x%08x', daemon.cal_crc32 & 0xffffffff) : '--',
 					cal_loaded: (daemon?.cal_loaded != null) ? !!daemon.cal_loaded : null,
 					cal_file: daemon?.cal_file || null,
 					bob_chip: daemon?.bob_chip || null,
@@ -1077,6 +1156,68 @@ const methods = {
 				onu_id: +(p.onu_id ?? -1)
 			});
 			return res || { ok: false, error: 'zte-fttrd 守护进程未响应' };
+		}
+	},
+
+	activate_fpga_firmware: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const target = '' + (p.target ?? 'auto');
+			if (!(target in FPGA_TARGETS)) {
+				unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: '目标固件槽位参数无效' };
+			}
+			const fpga = query_fpga_sysfs(null);
+			if (!fpga.is_fpga132) {
+				unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: '当前机型不是 ZX279132 FPGA OLT 架构，无需导入 FPGA 比特流' };
+			}
+			const st = lstat(FPGA_STAGE_PATH);
+			if (!st || st.type != 'file') {
+				if (st)
+					unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: '未找到已上传的暂存比特流文件，或文件类型非法（严禁符号链接）' };
+			}
+			if (st.size < FPGA_MIN_BYTES || st.size > FPGA_MAX_BYTES) {
+				unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: `固件文件大小无效（${st.size} 字节，需在 64 KiB ~ 16 MiB 之间）` };
+			}
+			if (!access(FPGA_EXTRACT_BIN, 'x')) {
+				unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: '系统缺少 zte-fttr-fw-extract 固件激活工具' };
+			}
+
+			/* Both FPGA_EXTRACT_BIN, FPGA_STAGE_PATH and enum target are strict constants */
+			const cmd = (target == 'auto')
+				? `${FPGA_EXTRACT_BIN} ${FPGA_STAGE_PATH} 2>&1`
+				: `${FPGA_EXTRACT_BIN} --target ${target} ${FPGA_STAGE_PATH} 2>&1`;
+			const fp = popen(cmd, 'r');
+			if (!fp) {
+				unlink(FPGA_STAGE_PATH);
+				return { ok: false, error: '启动 FPGA 固件激活工具失败' };
+			}
+			const out = clean_ascii(fp.read('all') || '', 240);
+			const rc = fp.close();
+			unlink(FPGA_STAGE_PATH);
+
+			const after = query_fpga_sysfs(null);
+			if (rc !== 0)
+				return {
+					ok: false,
+					error: length(out) ? `FPGA 比特流校验或灌装未通过：${out}` : 'FPGA 比特流灌装活检失败',
+					fpga_state: after.fpga_state
+				};
+			return {
+				ok: true,
+				detail: out,
+				fpga_state: after.fpga_state,
+				fpga_vendor: after.fpga_vendor,
+				fpga_version: after.fpga_version,
+				fpga_uid: after.fpga_uid,
+				fpga_temp_valid: after.fpga_temp_valid,
+				fpga_temp_c: after.fpga_temp_c
+			};
 		}
 	}
 };

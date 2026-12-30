@@ -906,6 +906,14 @@ struct fttr_ctx {
 	/* Global DBA registers read by the poll in hw mode, for ubus */
 	bool dba_regs_valid;
 	uint32_t dba_regs[13];
+	bool is_fpga132;
+	void (*olt_open_service)(struct fttr_ctx *ctx, struct fttr_onu *o);
+	char fpga_state[24];
+	char fpga_vendor[16];
+	char fpga_version_str[16];
+	char fpga_uid_str[32];
+	int32_t fpga_temp_mc;
+	bool fpga_temp_valid;
 	struct fttr_cfg cfg;
 	struct ux3326_ctx bosa;
 	struct fttr_onu onus[FTTR_MAX_ONUS];
@@ -1018,7 +1026,8 @@ int zx201_dba_test_block(struct fttr_ctx *ctx);
  */
 static inline bool fttr_urx_watched(const struct fttr_ctx *ctx)
 {
-	return ctx->urx_2x || ctx->native_set == FTTR_NATIVE_G7615V2;
+	return ctx->is_fpga132 || ctx->urx_2x ||
+	       ctx->native_set == FTTR_NATIVE_G7615V2;
 }
 
 /* Drift control in effect */

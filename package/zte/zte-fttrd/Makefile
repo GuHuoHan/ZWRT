@@ -3,8 +3,8 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fttrd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=38
-PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_g7615-ct105-ddm CONFIG_PACKAGE_zte-fttrd
+PKG_RELEASE:=39
+PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_g7615-ct105-ddm CONFIG_PACKAGE_zte-fttrd CONFIG_TARGET_zte_zx279132 CONFIG_TARGET_zte_zx279133
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -16,8 +16,8 @@ define Package/zte-fttrd
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=PON & Optical
-  TITLE:=ZTE ZX279201 + UX3326/UX3326S Native 64-bit FTTR Downlink OLT Daemon
-  DEPENDS:=@TARGET_zte +kmod-zte-zx279201 +kmod-i2c-gpio +libubox +libubus +libuci +libblobmsg-json
+  TITLE:=ZTE ZX279132 FPGA / ZX279201 + UX3326/UX3326S Native 64-bit FTTR Downlink OLT Daemon
+  DEPENDS:=@TARGET_zte +TARGET_zte_zx279132:kmod-zte-zx279132-fpga +TARGET_zte_zx279133:kmod-zte-zx279201 +kmod-i2c-gpio +libubox +libubus +libuci +libblobmsg-json
 endef
 
 define Package/g7615-ct105-ddm
@@ -32,7 +32,7 @@ define Package/zte-fttrd/conffiles
 /etc/config/zte_fttr
 endef
 
-TARGET_CFLAGS += -std=gnu11 -Wall -Wextra -Os -ffunction-sections -fdata-sections
+TARGET_CFLAGS += -std=gnu11 -Wall -Wextra -Werror -Os -ffunction-sections -fdata-sections
 TARGET_LDFLAGS += -Wl,--gc-sections
 
 define Build/Prepare
@@ -52,6 +52,7 @@ define Build/Compile/daemon
 		$(PKG_BUILD_DIR)/ux3326s.c \
 		$(PKG_BUILD_DIR)/zx201_olt.c \
 		$(PKG_BUILD_DIR)/zx201_dba.c \
+		$(PKG_BUILD_DIR)/fpga132_olt.c \
 		$(PKG_BUILD_DIR)/omci_olt.c \
 		$(PKG_BUILD_DIR)/loid_auth.c \
 		$(TARGET_LDFLAGS) -lubox -lubus -luci -lblobmsg_json \
@@ -70,11 +71,13 @@ endef
 
 define Package/zte-fttrd/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults \
-		$(1)/etc/hotplug.d/iface $(1)/etc/zte
+		$(1)/etc/hotplug.d/iface $(1)/etc/zte $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-fttrd $(1)/usr/sbin/zte-fttrd
 	$(INSTALL_BIN) ./files/zte-fttr-mgmt $(1)/usr/libexec/zte-fttr-mgmt
+	$(INSTALL_BIN) ./files/zte-fttr-fw-extract $(1)/usr/libexec/zte-fttr-fw-extract
 	$(INSTALL_DATA) ./files/60-zte-fttr-mgmt $(1)/etc/hotplug.d/iface/60-zte-fttr-mgmt
 	$(INSTALL_DATA) ./files/UX3326.ini $(1)/etc/zte/UX3326.ini
+	$(INSTALL_DATA) ./files/zte-fttrd.keep $(1)/lib/upgrade/keep.d/zte-fttrd
 	$(INSTALL_CONF) ./files/zte_fttr.config $(1)/etc/config/zte_fttr
 	$(INSTALL_BIN) ./files/zte-fttrd.init $(1)/etc/init.d/zte-fttrd
 	$(INSTALL_BIN) ./files/96_zte-fttr-bridge $(1)/etc/uci-defaults/96_zte-fttr-bridge

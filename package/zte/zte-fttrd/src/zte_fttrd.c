@@ -14,6 +14,7 @@
 #include <libubus.h>
 
 #include "zte_fttrd.h"
+#include "fpga132_olt.h"
 
 static struct fttr_ctx g_ctx;
 static struct ubus_context *g_ubus;
@@ -209,11 +210,19 @@ static int fttr_stop_hw_only(void)
 	int s;
 
 	memset(&tmp, 0, sizeof(tmp));
+	tmp.is_fpga132 = fpga132_detect_platform();
 	tmp.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
 	if (tmp.periph_fd >= 0) {
-		(void)zx201_olt_set_laser(&tmp, false);
-		(void)zx201_reg_write(&tmp, ZX201_REG_GPIO_OUT, 0U);
+		if (tmp.is_fpga132) {
+			tmp.hw_ready = true;
+			(void)fpga132_olt_set_laser(&tmp, false);
+		} else {
+			(void)zx201_olt_set_laser(&tmp, false);
+			(void)zx201_reg_write(&tmp, ZX201_REG_GPIO_OUT, 0U);
+		}
 		close(tmp.periph_fd);
+	} else if (tmp.is_fpga132) {
+		fpga132_led_update(&tmp);
 	} else {
 		zx201_led_update(&tmp);
 	}
@@ -478,9 +487,12 @@ static void fttr_status_dba(struct blob_buf *b)
 
 			for (unsigned int i = 0; i < 13U; i++) {
 				char key[32];
+				uint32_t addr = g_ctx.is_fpga132 ? fpga132_dba_reg_addr(i) :
+								   zx201_dba_reg_addr(i);
 
-				snprintf(key, sizeof(key), "%s_0x%06x", zx201_dba_reg_name(i),
-					 zx201_dba_reg_addr(i));
+				snprintf(key, sizeof(key),
+					 g_ctx.is_fpga132 ? "%s_0x%04x" : "%s_0x%06x",
+					 zx201_dba_reg_name(i), addr);
 				snprintf(hex, sizeof(hex), "0x%08x", g_ctx.dba_regs[i]);
 				blobmsg_add_string(b, key, hex);
 			}
@@ -553,7 +565,8 @@ static int ubus_fttr_onu_stats(struct ubus_context *ctx, struct ubus_object *obj
 		return UBUS_STATUS_INVALID_ARGUMENT;
 
 	id = blobmsg_get_u32(tb[0]);
-	ret = zx201_olt_onu_stats(&g_ctx, id, &stats);
+	ret = g_ctx.is_fpga132 ? fpga132_olt_onu_stats(&g_ctx, id, &stats) :
+				 zx201_olt_onu_stats(&g_ctx, id, &stats);
 	switch (ret) {
 	case 0:
 		break;
@@ -602,8 +615,26 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	(void)obj;
 	(void)method;
 	(void)msg;
+	if (g_ctx.is_fpga132)
+		fpga132_refresh_sysfs_telemetry(&g_ctx);
 	blob_buf_init(&b, 0);
 
+	blobmsg_add_string(&b, "olt_chip",
+			   g_ctx.is_fpga132 ? "ZX279132-FPGA" : "ZX279201");
+	if (g_ctx.is_fpga132) {
+		blobmsg_add_string(&b, "fpga_state",
+				   g_ctx.fpga_state[0] ? g_ctx.fpga_state : "unknown");
+		blobmsg_add_string(&b, "fpga_vendor",
+				   g_ctx.fpga_vendor[0] ? g_ctx.fpga_vendor : "none");
+		blobmsg_add_string(&b, "fpga_version",
+				   g_ctx.fpga_version_str[0] ? g_ctx.fpga_version_str : "0x00000000");
+		blobmsg_add_string(&b, "fpga_uid",
+				   g_ctx.fpga_uid_str[0] ? g_ctx.fpga_uid_str : "000000000000000000000000");
+		blobmsg_add_u8(&b, "fpga_temp_valid", g_ctx.fpga_temp_valid);
+		if (g_ctx.fpga_temp_valid)
+			blobmsg_add_double(&b, "fpga_temp_c",
+					   (double)g_ctx.fpga_temp_mc / 1000.0);
+	}
 	blobmsg_add_u8(&b, "hw_ready", g_ctx.hw_ready);
 	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
@@ -618,10 +649,13 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
 	if (g_ctx.hw_ready && !g_ctx.urx_2x)
 		blobmsg_add_string(&b, "urx_native_profile",
-				   zx201_native_profile(&g_ctx));
+				   g_ctx.is_fpga132 ? fpga132_native_profile(&g_ctx) :
+						      zx201_native_profile(&g_ctx));
 	fttr_status_dba(&b);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
-	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
+	blobmsg_add_string(&b, "laser_guard",
+			   g_ctx.is_fpga132 ? fpga132_laser_lease_name(&g_ctx) :
+					      zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
 			g_ctx.lease_state == FTTR_LEASE_ARMED ? FTTR_LASER_LEASE_MS : 0U);
 	blobmsg_add_u32(&b, "laser_forced_off", g_ctx.lease_forced);
@@ -771,7 +805,10 @@ static void cancel_pending_relight(void)
 static void relight_timer_cb(struct uloop_timeout *t)
 {
 	(void)t;
-	zx201_olt_relight_complete(&g_ctx);
+	if (g_ctx.is_fpga132)
+		fpga132_olt_relight_complete(&g_ctx);
+	else
+		zx201_olt_relight_complete(&g_ctx);
 	/* Discovery at the fast pace again, so the slave is back in seconds */
 	g_ctx.idle_ticks = 0;
 	fttr_sync_datapath_sysfs(&g_ctx, true);
@@ -788,9 +825,15 @@ void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms)
 
 static void lease_timer_cb(struct uloop_timeout *t)
 {
-	zx201_laser_lease_feed(&g_ctx);
+	if (g_ctx.is_fpga132)
+		fpga132_laser_lease_feed(&g_ctx);
+	else
+		zx201_laser_lease_feed(&g_ctx);
 	if (g_ctx.lease_lost) {
-		zx201_olt_laser_lease_lost(&g_ctx);
+		if (g_ctx.is_fpga132)
+			fpga132_olt_laser_lease_lost(&g_ctx);
+		else
+			zx201_olt_laser_lease_lost(&g_ctx);
 		g_ctx.idle_ticks = 0;
 		fttr_sync_datapath_sysfs(&g_ctx, true);
 	}
@@ -818,48 +861,75 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		bool was_lit = g_ctx.laser_on;
 
 		cancel_pending_relight();
+		if (g_ctx.is_fpga132 && !g_ctx.hw_ready)
+			(void)fpga132_olt_poll_standby(&g_ctx);
 		/* A UX3326S in an I2C fault cannot be lit now: light it when
 		 * it comes back instead of dropping the request.
 		 */
 		if (g_ctx.bosa.i2c_fault)
 			g_ctx.bosa.i2c_fault_lit = true;
-		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
+		rc = g_ctx.is_fpga132 ?
+		     fpga132_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated) :
+		     zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
 		/* Lit from dark: a fresh start, as in ubus_fttr_reload() */
-		if (!was_lit && g_ctx.laser_on)
-			zx201_olt_relock_reset(&g_ctx);
+		if (!was_lit && g_ctx.laser_on) {
+			if (g_ctx.is_fpga132)
+				fpga132_olt_relock_reset(&g_ctx);
+			else
+				zx201_olt_relock_reset(&g_ctx);
+		}
 		uloop_timeout_set(&g_poll_timer, 500);
 	} else if (strcmp(cmd, "laser_off") == 0) {
 		cancel_pending_relight();
 		/* Nor may a UX3326S coming back from an I2C fault light it */
 		g_ctx.bosa.i2c_fault_lit = false;
-		rc = zx201_olt_set_laser(&g_ctx, false);
+		rc = g_ctx.is_fpga132 ? fpga132_olt_set_laser(&g_ctx, false) :
+					zx201_olt_set_laser(&g_ctx, false);
 	} else if (strcmp(cmd, "rescan") == 0) {
 		g_ctx.garbled_relights = 0;
 		g_ctx.garbled_streak = 0;
-		(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
+		if (g_ctx.is_fpga132) {
+			if (!g_ctx.hw_ready)
+				(void)fpga132_olt_poll_standby(&g_ctx);
+			(void)fpga132_olt_poll_ploam_and_ranging(&g_ctx);
+		} else {
+			(void)zx201_olt_poll_ploam_and_ranging(&g_ctx);
+		}
 		uloop_timeout_set(&g_poll_timer, 1000);
 	} else if (strcmp(cmd, "reboot_onu") == 0 && onu_id >= 0) {
-		rc = zx201_olt_reboot_onu(&g_ctx, (uint8_t)onu_id);
+		rc = g_ctx.is_fpga132 ?
+		     fpga132_olt_reboot_onu(&g_ctx, (uint8_t)onu_id) :
+		     zx201_olt_reboot_onu(&g_ctx, (uint8_t)onu_id);
 	} else if (strcmp(cmd, "isolate_onu") == 0 && onu_id >= 0) {
-		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, true);
+		rc = g_ctx.is_fpga132 ?
+		     fpga132_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, true) :
+		     zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, true);
 	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0) {
-		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false);
+		rc = g_ctx.is_fpga132 ?
+		     fpga132_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false) :
+		     zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false);
 	} else if (strcmp(cmd, "reauth") == 0) {
 		/* No onu_id (or -1): every slave */
-		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
+		rc = !g_ctx.hw_ready ? -ENODEV :
+		     g_ctx.is_fpga132 ? fpga132_olt_reauth(&g_ctx, onu_id) :
+					zx201_olt_reauth(&g_ctx, onu_id);
 		if (!g_prov_timer.pending)
 			uloop_timeout_set(&g_prov_timer, 250);
 	} else if (strcmp(cmd, "dba_static") == 0) {
 		/* hw DBA off until the next start, the slaves stay online */
-		rc = zx201_dba_manual_static(&g_ctx);
+		rc = g_ctx.is_fpga132 ? fpga132_dba_manual_static(&g_ctx) :
+					zx201_dba_manual_static(&g_ctx);
 	} else if (strcmp(cmd, "dba_test_block") == 0) {
 		/* Test only: grants held off until the watchdog falls back */
-		rc = zx201_dba_test_block(&g_ctx);
+		rc = g_ctx.is_fpga132 ? fpga132_dba_test_block(&g_ctx) :
+					zx201_dba_test_block(&g_ctx);
 	} else if (strcmp(cmd, "eqd_nudge") == 0 && onu_id >= 0 && tb[ACT_VALUE]) {
 		/* Test only: shift one burst by +-32 bits at most */
-		rc = g_ctx.hw_ready ?
-		     zx201_olt_eqd_nudge(&g_ctx, onu_id, (int)(int32_t)blobmsg_get_u32(tb[ACT_VALUE])) :
-		     -ENODEV;
+		int bits = (int)(int32_t)blobmsg_get_u32(tb[ACT_VALUE]);
+
+		rc = !g_ctx.hw_ready ? -ENODEV :
+		     g_ctx.is_fpga132 ? fpga132_olt_eqd_nudge(&g_ctx, onu_id, bits) :
+					zx201_olt_eqd_nudge(&g_ctx, onu_id, bits);
 	} else {
 		rc = -EINVAL;
 	}
@@ -889,11 +959,21 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	g_ctx.cfg.urx_profile = old.urx_profile;
 	g_ctx.cfg.dba_mode = old.dba_mode;
 	/* Saved settings: hw DBA may try again at the next start */
-	zx201_dba_guard_reset();
+	if (g_ctx.is_fpga132)
+		fpga132_dba_guard_reset();
+	else
+		zx201_dba_guard_reset();
 	cancel_pending_relight();
+	/* Hot bitstream activation on ZX279132 STANDBY -> READY */
+	if (g_ctx.is_fpga132 && !g_ctx.hw_ready)
+		(void)fpga132_olt_poll_standby(&g_ctx);
 	/* Slaves admitted under other LOID rules register again */
-	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
-		zx201_olt_auth_policy_changed(&g_ctx);
+	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled) {
+		if (g_ctx.is_fpga132)
+			fpga132_olt_auth_policy_changed(&g_ctx);
+		else
+			zx201_olt_auth_policy_changed(&g_ctx);
+	}
 	mgmt_changed = old.mgmt_enabled != g_ctx.cfg.mgmt_enabled ||
 		       old.mgmt_vid != g_ctx.cfg.mgmt_vid;
 	fttr_secure_zero(&old, sizeof(old));
@@ -907,7 +987,10 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 		omci_olt_optical_apply(&g_ctx, &g_ctx.onus[i]);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 	/* guaranteed_mbps / max_mbps into the T-CONT table */
-	zx201_dba_cfg_changed(&g_ctx);
+	if (g_ctx.is_fpga132)
+		fpga132_dba_cfg_changed(&g_ctx);
+	else
+		zx201_dba_cfg_changed(&g_ctx);
 	/* Provisioned slaves get the new management VLAN MEs (MIB reset) */
 	if (mgmt_changed && g_ctx.hw_ready && g_ctx.cfg.enabled)
 		omci_olt_mgmt_changed(&g_ctx);
@@ -916,13 +999,21 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;
 	if (g_ctx.hw_ready) {
 		bool was_lit = g_ctx.laser_on;
+		bool want_lit = g_ctx.cfg.enabled && g_ctx.bosa.calibrated;
 
-		(void)zx201_olt_set_laser(&g_ctx, g_ctx.cfg.enabled && g_ctx.bosa.calibrated);
+		if (g_ctx.is_fpga132)
+			(void)fpga132_olt_set_laser(&g_ctx, want_lit);
+		else
+			(void)zx201_olt_set_laser(&g_ctx, want_lit);
 		/* Lit again from dark (or a pending relight cancelled above): a
 		 * fresh start, the relock backoff of the old link does not apply.
 		 */
-		if (!was_lit && g_ctx.laser_on)
-			zx201_olt_relock_reset(&g_ctx);
+		if (!was_lit && g_ctx.laser_on) {
+			if (g_ctx.is_fpga132)
+				fpga132_olt_relock_reset(&g_ctx);
+			else
+				zx201_olt_relock_reset(&g_ctx);
+		}
 	}
 	uloop_timeout_set(&g_poll_timer, 500);
 	/* The rest is in effect; the init script restarts on this answer */
@@ -974,8 +1065,12 @@ static void drift_timer_cb(struct uloop_timeout *t)
 				break;
 			}
 		}
-		if (any_online)
-			zx201_olt_drift_tick(&g_ctx);
+		if (any_online) {
+			if (g_ctx.is_fpga132)
+				fpga132_olt_drift_tick(&g_ctx);
+			else
+				zx201_olt_drift_tick(&g_ctx);
+		}
 	}
 	uloop_timeout_set(t, (run && any_online) ? (int)g_ctx.cfg.drift_interval_ms : 1000);
 }
@@ -984,8 +1079,12 @@ static struct uloop_timeout g_drift_timer = { .cb = drift_timer_cb };
 
 static void los_timer_cb(struct uloop_timeout *t)
 {
-	if (g_ctx.cfg.enabled)
-		zx201_olt_los_tick(&g_ctx);
+	if (g_ctx.cfg.enabled) {
+		if (g_ctx.is_fpga132)
+			fpga132_olt_los_tick(&g_ctx);
+		else
+			zx201_olt_los_tick(&g_ctx);
+	}
 	uloop_timeout_set(t, FTTR_LOS_SCAN_MS);
 }
 
@@ -994,20 +1093,33 @@ static struct uloop_timeout g_los_timer = { .cb = los_timer_cb };
 static void poll_timer_cb(struct uloop_timeout *t)
 {
 	int next_ms = 2000;
+	bool active;
 
 	if (g_ctx.relight_pending) {
 		uloop_timeout_set(t, 500);
 		return;
 	}
+	if (g_ctx.is_fpga132 && !g_ctx.hw_ready &&
+	    fpga132_olt_poll_standby(&g_ctx) && g_ctx.laser_on) {
+		ux3326_poll_ddm_and_lut(&g_ctx);
+		fpga132_led_update(&g_ctx);
+		uloop_timeout_set(t, 500);
+		return;
+	}
 	if (!g_ctx.cfg.enabled || !g_ctx.laser_on) {
 		ux3326_poll_ddm_and_lut(&g_ctx);
-		zx201_led_update(&g_ctx);
-		uloop_timeout_set(t, 10000);
+		if (g_ctx.is_fpga132)
+			fpga132_led_update(&g_ctx);
+		else
+			zx201_led_update(&g_ctx);
+		uloop_timeout_set(t, g_ctx.is_fpga132 && !g_ctx.hw_ready ? 2000 : 10000);
 		return;
 	}
 
 	ux3326_poll_ddm_and_lut(&g_ctx);
-	if (zx201_olt_poll_ploam_and_ranging(&g_ctx)) {
+	active = g_ctx.is_fpga132 ? fpga132_olt_poll_ploam_and_ranging(&g_ctx) :
+				    zx201_olt_poll_ploam_and_ranging(&g_ctx);
+	if (active) {
 		g_ctx.idle_ticks = 0;
 		bool ranging_pending = false;
 		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1025,7 +1137,10 @@ static void poll_timer_cb(struct uloop_timeout *t)
 		next_ms = (g_ctx.idle_ticks < 5U) ? 2000 :
 			  (g_ctx.idle_ticks < 15U) ? 5000 : 10000;
 	}
-	zx201_led_update(&g_ctx);
+	if (g_ctx.is_fpga132)
+		fpga132_led_update(&g_ctx);
+	else
+		zx201_led_update(&g_ctx);
 	fttr_sync_datapath_sysfs(&g_ctx, false);
 	if (!g_prov_timer.pending)
 		uloop_timeout_set(&g_prov_timer, 250);
@@ -1055,21 +1170,45 @@ static int fttr_bob_check(void)
 		}
 	}
 	memset(&g_ctx, 0, sizeof(g_ctx));
+	g_ctx.is_fpga132 = fpga132_detect_platform();
+	g_ctx.periph_fd = -1;
 	g_ctx.omci_sock = -1;
 	g_ctx.bosa.i2c_fd = -1;
 	g_ctx.bosa.last_lut_idx = -1;
-	g_ctx.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
-	if (g_ctx.periph_fd < 0) {
-		fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n", strerror(errno));
-		return 1;
+	if (g_ctx.is_fpga132) {
+		fpga132_refresh_sysfs_telemetry(&g_ctx);
+		if (strcmp(g_ctx.fpga_state, "ready") == 0) {
+			g_ctx.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
+			if (g_ctx.periph_fd < 0) {
+				fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n",
+					strerror(errno));
+				return 1;
+			}
+			g_ctx.hw_ready = true;
+			if (!fpga132_olt_is_laser_dark(&g_ctx, &txdis)) {
+				fprintf(stderr, "zte-fttrd: laser not off (0x4400=0x%08x); stop zte-fttrd first\n",
+					txdis);
+				close(g_ctx.periph_fd);
+				return 1;
+			}
+			(void)fpga132_olt_set_laser(&g_ctx, false);
+		} else {
+			txdis = 1U; /* FPGA held in PROG_B/reset standby */
+		}
+	} else {
+		g_ctx.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
+		if (g_ctx.periph_fd < 0) {
+			fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n", strerror(errno));
+			return 1;
+		}
+		if (zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis) != 0 || !(txdis & 1U)) {
+			fprintf(stderr, "zte-fttrd: laser not off (0x004400=0x%08x); stop zte-fttrd first\n",
+				txdis);
+			close(g_ctx.periph_fd);
+			return 1;
+		}
+		(void)zx201_olt_set_laser(&g_ctx, false);
 	}
-	if (zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis) != 0 || !(txdis & 1U)) {
-		fprintf(stderr, "zte-fttrd: laser not off (0x004400=0x%08x); stop zte-fttrd first\n",
-			txdis);
-		close(g_ctx.periph_fd);
-		return 1;
-	}
-	(void)zx201_olt_set_laser(&g_ctx, false);
 
 	rc = ux3326_init(&g_ctx);
 	ux3326_poll_ddm_and_lut(&g_ctx);
@@ -1078,6 +1217,7 @@ static int fttr_bob_check(void)
 	      (b->id_ok && !b->cal_rejected && b->verify_errors == 0));
 
 	printf("=== Downstream BOSA check (laser held off) ===\n");
+	printf("  olt_chip    = %s\n", g_ctx.is_fpga132 ? "ZX279132-FPGA" : "ZX279201");
 	printf("  chip        = %s (DT zte,fttr-bob)\n", ux3326_chip_name(b->chip));
 	printf("  i2c_bus     = %d\n", b->i2c_bus);
 	if (b->chip == FTTR_BOB_UX3326S)
@@ -1094,8 +1234,13 @@ static int fttr_bob_check(void)
 		       b->verify_errors);
 	printf("  ddm         = temp=%.2f C vcc=%.3f V bias=%.2f mA tx=%.2f dBm\n",
 	       b->temp_c, b->vcc_v, b->bias_ma, b->tx_power_dbm);
-	txdis = 0;
-	(void)zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis);
+	if (g_ctx.is_fpga132) {
+		if (g_ctx.periph_fd >= 0)
+			txdis = fpga132_olt_is_laser_dark(&g_ctx, NULL) ? 1U : 0U;
+	} else {
+		txdis = 0;
+		(void)zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis);
+	}
 	printf("  tx_dis      = %u (1 = laser off)\n", txdis & 1U);
 	printf("  result      = %s\n", ok ? "ready, the laser may be enabled" :
 	       (rc == 0 && b->calibrated) ?
@@ -1103,9 +1248,16 @@ static int fttr_bob_check(void)
 	       "NOT ready, keep the laser off");
 
 	ux3326_close(&g_ctx);
-	(void)zx201_olt_set_laser(&g_ctx, false);
-	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
-	close(g_ctx.periph_fd);
+	if (g_ctx.is_fpga132) {
+		if (g_ctx.periph_fd >= 0) {
+			(void)fpga132_olt_set_laser(&g_ctx, false);
+			close(g_ctx.periph_fd);
+		}
+	} else {
+		(void)zx201_olt_set_laser(&g_ctx, false);
+		(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+		close(g_ctx.periph_fd);
+	}
 	return ok ? 0 : 1;
 }
 
@@ -1126,13 +1278,15 @@ int main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "--bob-check") == 0)
 		return fttr_bob_check();
 	if (argc > 1 && strcmp(argv[1], "--diag") == 0) {
-		int r1 = zx201_olt_diag();
+		int r1 = fpga132_detect_platform() ? fpga132_olt_diag() :
+						     zx201_olt_diag();
 		int r2 = ux3326_diag();
 		return (r1 == 0 && r2 == 0) ? 0 : 1;
 	}
 	if (argc >= 3 && strcmp(argv[1], "--reg") == 0) {
 		struct fttr_ctx tmp;
 		memset(&tmp, 0, sizeof(tmp));
+		tmp.is_fpga132 = fpga132_detect_platform();
 		tmp.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
 		if (tmp.periph_fd < 0) {
 			fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n",
@@ -1142,12 +1296,18 @@ int main(int argc, char **argv)
 		uint32_t addr = (uint32_t)strtoul(argv[2], NULL, 0);
 		if (argc >= 4) {
 			uint32_t wv = (uint32_t)strtoul(argv[3], NULL, 0);
-			int wrc = zx201_reg_write(&tmp, addr, wv);
-			printf("W 0x%06x = 0x%08x (rc=%d)\n", addr, wv, wrc);
+			int wrc = tmp.is_fpga132 ? fpga132_reg_write(&tmp, addr, wv) :
+						   zx201_reg_write(&tmp, addr, wv);
+			printf(tmp.is_fpga132 ? "W 0x%04x = 0x%08x (rc=%d)\n" :
+						"W 0x%06x = 0x%08x (rc=%d)\n",
+			       addr, wv, wrc);
 		}
 		uint32_t rv = 0;
-		int rrc = zx201_reg_read(&tmp, addr, &rv);
-		printf("R 0x%06x = 0x%08x (rc=%d)\n", addr, rv, rrc);
+		int rrc = tmp.is_fpga132 ? fpga132_reg_read(&tmp, addr, &rv) :
+					   zx201_reg_read(&tmp, addr, &rv);
+		printf(tmp.is_fpga132 ? "R 0x%04x = 0x%08x (rc=%d)\n" :
+					"R 0x%06x = 0x%08x (rc=%d)\n",
+		       addr, rv, rrc);
 		close(tmp.periph_fd);
 		return rrc == 0 ? 0 : 1;
 	}
@@ -1160,6 +1320,9 @@ int main(int argc, char **argv)
 	}
 
 	memset(&g_ctx, 0, sizeof(g_ctx));
+	g_ctx.is_fpga132 = fpga132_detect_platform();
+	if (g_ctx.is_fpga132)
+		g_ctx.olt_open_service = fpga132_olt_open_service;
 	g_ctx.periph_fd = -1;
 	g_ctx.omci_sock = -1;
 	g_ctx.bosa.i2c_fd = -1;
@@ -1176,10 +1339,15 @@ int main(int argc, char **argv)
 	if (omci_rc < 0)
 		fprintf(stderr, "zte-fttrd: omci_olt_open(mini-olt) failed (%d); OMCI disabled\n",
 			omci_rc);
-	int olt_rc = zx201_olt_hw_init(&g_ctx);
+	int olt_rc = g_ctx.is_fpga132 ? fpga132_olt_hw_init(&g_ctx) :
+					zx201_olt_hw_init(&g_ctx);
 	int bosa_rc = ux3326_init(&g_ctx);
-	if (olt_rc == 0 && bosa_rc == 0 && g_ctx.cfg.enabled && g_ctx.bosa.calibrated) {
-		(void)zx201_olt_set_laser(&g_ctx, true);
+	if (olt_rc == 0 && g_ctx.hw_ready && bosa_rc == 0 &&
+	    g_ctx.cfg.enabled && g_ctx.bosa.calibrated) {
+		if (g_ctx.is_fpga132)
+			(void)fpga132_olt_set_laser(&g_ctx, true);
+		else
+			(void)zx201_olt_set_laser(&g_ctx, true);
 		usleep(5000);
 		ux3326_poll_ddm_and_lut(&g_ctx);
 	}
@@ -1206,8 +1374,12 @@ int main(int argc, char **argv)
 	cancel_pending_relight();
 	uloop_timeout_cancel(&g_lease_timer);
 	/* Guaranteed laser safety shutdown (paired with kernel .release fallback) */
-	(void)zx201_olt_set_laser(&g_ctx, false);
-	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+	if (g_ctx.is_fpga132) {
+		(void)fpga132_olt_set_laser(&g_ctx, false);
+	} else {
+		(void)zx201_olt_set_laser(&g_ctx, false);
+		(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+	}
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
 	g_ctx.cfg.mcast_unicast = FTTR_MC_UC_AUTO;
 	fttr_sync_mcast_uc(&g_ctx, false);

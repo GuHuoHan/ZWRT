@@ -126,6 +126,22 @@ body.dark .zfttr-modal {
 	border-radius: var(--zfttr-radius-sm); border: 1px solid var(--zfttr-border-strong);
 	background: var(--zfttr-surface); color: var(--zfttr-text); font-size: 13px;
 }
+.zfttr-file-picker {
+	display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.zfttr-file-meta {
+	font-size: 12px; color: var(--zfttr-muted); font-family: var(--zfttr-mono);
+	word-break: break-all;
+}
+.zfttr-progress {
+	width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+	background: var(--zfttr-surface-alt); border: 1px solid var(--zfttr-border);
+	margin-top: 6px;
+}
+.zfttr-progress > div {
+	height: 100%; width: 0%; background: var(--zfttr-accent);
+	transition: width 0.15s ease;
+}
 
 @media (max-width: 600px) {
 	.zfttr-card { padding: 14px; }

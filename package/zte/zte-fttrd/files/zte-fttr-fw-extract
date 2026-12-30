@@ -1,0 +1,291 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Stage and hot-activate user-supplied OEM ZX279132 FTTR SRAM FPGA bitstreams
+# (fpga_firmware.bin / fpga_firmware_zg.bin / fpga_firmware_zg_5.bin) into
+# /lib/firmware/zte/ and trigger kmod-zte-zx279132-fpga + zte-fttrd reload.
+# Zero proprietary bitstream bytes are shipped in ZWRT.
+
+set -eu
+
+FW_DIR="/lib/firmware/zte"
+SYSFS_DIR="/sys/class/misc/peripheral/device"
+MIN_BYTES=65536
+MAX_BYTES=8388608
+ARCHIVE_MAX_BYTES=16777216
+
+usage() {
+	cat >&2 <<'EOF'
+Usage:
+  zte-fttr-fw-extract --auto
+  zte-fttr-fw-extract [--target fpga_firmware.bin|fpga_firmware_zg.bin|fpga_firmware_zg_5.bin] <bitstream_file_or_tar_gz_or_dir>
+EOF
+}
+
+file_size_bytes() {
+	wc -c < "$1" 2>/dev/null | tr -d '[:space:]'
+}
+
+valid_fw_file() {
+	local f="$1" sz
+	[ -f "$f" ] && [ ! -L "$f" ] || return 1
+	sz="$(file_size_bytes "$f" || echo 0)"
+	case "$sz" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$sz" -ge "$MIN_BYTES" ] && [ "$sz" -le "$MAX_BYTES" ]
+}
+
+detect_target_name() {
+	local src="$1" hint="${2:-}" hdr base
+	case "$hint" in
+		fpga_firmware.bin|fpga_firmware_zg.bin|fpga_firmware_zg_5.bin)
+			printf '%s\n' "$hint"
+			return 0
+			;;
+	esac
+	base="$(basename "$src")"
+	case "$base" in
+		fpga_firmware.bin|fpga_firmware_zg.bin|fpga_firmware_zg_5.bin)
+			printf '%s\n' "$base"
+			return 0
+			;;
+		*zg_5*|*ZG_5*)
+			printf 'fpga_firmware_zg_5.bin\n'
+			return 0
+			;;
+		*zg*|*ZG*|*pango*|*PANGO*)
+			printf 'fpga_firmware_zg.bin\n'
+			return 0
+			;;
+	esac
+	hdr="$(hexdump -n 256 -v -e '1/1 "%02x"' "$src" 2>/dev/null || true)"
+	case "$hdr" in
+		*aa995566*|*5599aa66*)
+			printf 'fpga_firmware.bin\n'
+			;;
+		*)
+			printf 'fpga_firmware_zg.bin\n'
+			;;
+	esac
+}
+
+have_installed_fw() {
+	local n
+	for n in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+		if valid_fw_file "$FW_DIR/$n"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+trigger_reload() {
+	local st=""
+	if [ -w "$SYSFS_DIR/fpga_reload" ]; then
+		printf '1\n' > "$SYSFS_DIR/fpga_reload" 2>/dev/null || true
+	fi
+	if command -v ubus >/dev/null 2>&1 && ubus list zte.fttr >/dev/null 2>&1; then
+		ubus -t 3 call zte.fttr reload >/dev/null 2>&1 || true
+	fi
+	st="$(cat "$SYSFS_DIR/fpga_state" 2>/dev/null || echo "staged")"
+	printf '%s\n' "$st"
+}
+
+stage_one_file() {
+	local src="$1" hint="${2:-}" replace="${3:-0}" dst_name tmp_dst sz
+	valid_fw_file "$src" || {
+		echo "invalid bitstream size or file type: $src (must be regular file ${MIN_BYTES}..${MAX_BYTES} bytes)" >&2
+		return 1
+	}
+	dst_name="$(detect_target_name "$src" "$hint")"
+	mkdir -p "$FW_DIR"
+	chmod 0755 "$FW_DIR" 2>/dev/null || true
+	tmp_dst="$FW_DIR/.${dst_name}.tmp.$$"
+	rm -f "$tmp_dst"
+	cp -f "$src" "$tmp_dst"
+	chmod 0644 "$tmp_dst"
+	sync 2>/dev/null || true
+	if [ "$replace" = "1" ]; then
+		for old in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+			[ "$old" = "$dst_name" ] || rm -f "$FW_DIR/$old"
+		done
+	fi
+	mv -f "$tmp_dst" "$FW_DIR/$dst_name"
+	sync 2>/dev/null || true
+	sz="$(file_size_bytes "$FW_DIR/$dst_name")"
+	printf '%s:%s\n' "$dst_name" "$sz"
+}
+
+auto_mode() {
+	local st dir n
+	if have_installed_fw; then
+		st="$(cat "$SYSFS_DIR/fpga_state" 2>/dev/null || echo "")"
+		if [ "$st" = "missing_bitstream" ] || [ "$st" = "uninitialized" ]; then
+			trigger_reload >/dev/null || true
+		fi
+		return 0
+	fi
+	for dir in /etc/zte /tagparam /userconfig; do
+		[ -d "$dir" ] || continue
+		for n in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+			if valid_fw_file "$dir/$n"; then
+				stage_one_file "$dir/$n" "$n" 0 >/dev/null || true
+			fi
+		done
+	done
+	if have_installed_fw; then
+		trigger_reload >/dev/null || true
+	fi
+	return 0
+}
+
+TARGET_HINT=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--auto)
+			auto_mode
+			exit 0
+			;;
+		--target)
+			[ "$#" -ge 2 ] || { usage; exit 2; }
+			TARGET_HINT="$2"
+			shift 2
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			usage
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ "$#" -eq 1 ] || { usage; exit 2; }
+INPUT="$1"
+
+is_gzip_file() {
+	local f="$1" magic
+	[ -f "$f" ] && [ ! -L "$f" ] || return 1
+	magic="$(hexdump -n 2 -v -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
+	[ "$magic" = "1f8b" ]
+}
+
+stage_tarball() {
+	local src="$1" sz tmp_dir staged="" n found f info rc=0
+	sz="$(file_size_bytes "$src" || echo 0)"
+	case "$sz" in
+		''|*[!0-9]*) echo "invalid archive size: $src" >&2; return 1 ;;
+	esac
+	if [ "$sz" -lt 128 ] || [ "$sz" -gt "$ARCHIVE_MAX_BYTES" ]; then
+		echo "invalid tar.gz size: $sz bytes (max ${ARCHIVE_MAX_BYTES})" >&2
+		return 1
+	fi
+	if tar -tzf "$src" 2>/dev/null | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)'; then
+		echo "unsafe path in tar.gz archive" >&2
+		return 1
+	fi
+	if tar -tzvf "$src" 2>/dev/null | grep -Eq '(^[lcbph]| -> )'; then
+		echo "unsafe link or special file in tar.gz archive" >&2
+		return 1
+	fi
+	tmp_dir="$(mktemp -d /tmp/zte-fttr-fw.XXXXXX)"
+	trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+	if ! tar -xzf "$src" -C "$tmp_dir" 2>/dev/null; then
+		rm -rf "$tmp_dir"
+		trap - EXIT INT TERM
+		echo "failed to extract tar.gz archive" >&2
+		return 1
+	fi
+	for n in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+		found=""
+		for f in "$tmp_dir/$n" "$tmp_dir"/*/"$n" "$tmp_dir"/*/*/"$n"; do
+			if [ -f "$f" ] && [ ! -L "$f" ] && valid_fw_file "$f"; then
+				found="$f"
+				break
+			fi
+		done
+		if [ -n "$found" ]; then
+			if ! info="$(stage_one_file "$found" "$n" 0)"; then
+				rc=1
+				break
+			fi
+			staged="${staged:+$staged,}$info"
+		fi
+	done
+	rm -rf "$tmp_dir"
+	trap - EXIT INT TERM
+	if [ "$rc" -ne 0 ]; then
+		return "$rc"
+	fi
+	if [ -z "$staged" ]; then
+		echo "no valid fpga_firmware*.bin found in tar.gz archive" >&2
+		return 1
+	fi
+	printf '%s\n' "$staged"
+}
+
+prune_unused_fw() {
+	local vendor="$1" keep="" n
+	case "$vendor" in
+		xilinx)    keep="fpga_firmware.bin" ;;
+		pango-zg)  keep="fpga_firmware_zg.bin" ;;
+		pango-zg5) keep="fpga_firmware_zg_5.bin" ;;
+		*) return 0 ;;
+	esac
+	[ -f "$FW_DIR/$keep" ] || return 0
+	for n in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+		[ "$n" = "$keep" ] || rm -f "$FW_DIR/$n"
+	done
+	sync 2>/dev/null || true
+}
+
+STAGED=""
+FROM_BUNDLE=0
+if [ -d "$INPUT" ]; then
+	FROM_BUNDLE=1
+	for n in fpga_firmware.bin fpga_firmware_zg.bin fpga_firmware_zg_5.bin; do
+		if valid_fw_file "$INPUT/$n"; then
+			info="$(stage_one_file "$INPUT/$n" "$n" 0)"
+			STAGED="${STAGED:+$STAGED,}$info"
+		fi
+	done
+	[ -n "$STAGED" ] || {
+		echo "no valid fpga_firmware*.bin found in directory: $INPUT" >&2
+		exit 1
+	}
+elif is_gzip_file "$INPUT"; then
+	FROM_BUNDLE=1
+	STAGED="$(stage_tarball "$INPUT")"
+else
+	STAGED="$(stage_one_file "$INPUT" "$TARGET_HINT" 1)"
+fi
+
+STATE="$(trigger_reload)"
+VENDOR="$(cat "$SYSFS_DIR/fpga_vendor" 2>/dev/null || echo "staged")"
+VER="$(cat "$SYSFS_DIR/fpga_version" 2>/dev/null || echo "0x00000000")"
+UID_HEX="$(cat "$SYSFS_DIR/fpga_uid" 2>/dev/null || echo "000000000000000000000000")"
+if [ "$STATE" = "ready" ] && [ "$FROM_BUNDLE" = "1" ]; then
+	prune_unused_fw "$VENDOR"
+fi
+printf 'staged=%s state=%s vendor=%s version=%s uid=%s\n' \
+	"$STAGED" "$STATE" "$VENDOR" "$VER" "$UID_HEX"
+
+case "$STATE" in
+	ready|staged)
+		exit 0
+		;;
+	*)
+		echo "FPGA reload finished in non-ready state: $STATE" >&2
+		exit 1
+		;;
+esac

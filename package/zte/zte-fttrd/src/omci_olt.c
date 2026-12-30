@@ -694,7 +694,10 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		onu->auth_backoff = ctx->cfg.loid_retry_sec;
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID \"%s\" accepted (ME %s)\n",
 			onu->onu_id, onu->sn, onu->loid, fttr_loid_me_name(onu->auth_me));
-		zx201_olt_open_service(ctx, onu);
+		if (ctx->olt_open_service)
+			ctx->olt_open_service(ctx, onu);
+		else
+			zx201_olt_open_service(ctx, onu);
 		onu->prov_tries = 0U;
 		onu->omci_loss = 0U;
 		onu->sync_unanswered = 0U;

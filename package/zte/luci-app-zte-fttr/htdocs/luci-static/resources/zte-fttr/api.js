@@ -1,10 +1,14 @@
 'use strict';
 'require baseclass';
+'require request';
 'require rpc';
 'require ui';
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
-var CSS_ID = 'zfttr-css-v1';
+var CSS_ID = 'zfttr-css-v2';
+var FPGA_STAGE_PATH = '/tmp/zte_fttr_fpga.bin';
+var FPGA_MIN_BYTES = 65536;
+var FPGA_MAX_BYTES = 16777216;
 
 var callGetDashboard = rpc.declare({
 	object: 'luci.zte_fttr',
@@ -171,13 +175,69 @@ var callOltAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callActivateFpgaFirmware = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'activate_fpga_firmware',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
+function uploadAndActivateFpga(file, target, onProgress) {
+	if (!file)
+		return Promise.reject(new Error('请先选择原厂 FPGA 比特流 (.bin) 或多型号打包 (.tar.gz)'));
+	if (file.size < FPGA_MIN_BYTES || file.size > FPGA_MAX_BYTES)
+		return Promise.reject(new Error('文件大小需在 64 KiB ~ 16 MiB 之间（单个 .bin 不超过 8 MiB）'));
+
+	var fd = new FormData();
+	fd.append('sessionid', rpc.getSessionID());
+	fd.append('filename', FPGA_STAGE_PATH);
+	fd.append('filedata', file);
+
+	return request.post(L.env.cgi_base + '/cgi-upload', fd, {
+		timeout: 0,
+		progress: function(pev) {
+			if (typeof onProgress === 'function' && pev && pev.total > 0)
+				onProgress(Math.min(100, (pev.loaded / pev.total) * 100));
+		}
+	}).then(function(res) {
+		var reply = null;
+		try {
+			reply = res.json();
+		} catch (e) {}
+		if (!res.ok || (reply && reply.failure))
+			throw new Error((reply && (reply.message || reply.failure)) || ('HTTP ' + res.status));
+		return callActivateFpgaFirmware({ target: target || 'auto' });
+	});
+}
+
+function fpgaStateInfo(olt) {
+	var st = String((olt && olt.fpga_state) || 'missing_bitstream');
+	var vendor = String((olt && olt.fpga_vendor) || '');
+	var ver = String((olt && olt.fpga_version) || '');
+	if (st === 'ready') {
+		var tag = '已就绪';
+		if (vendor && vendor !== 'none')
+			tag += ' · ' + vendor.toUpperCase();
+		if (ver && ver !== '0x00000000')
+			tag += ' ' + ver;
+		return { tone: 'ok', text: tag };
+	}
+	if (st === 'missing_bitstream' || st === 'uninitialized')
+		return { tone: 'warn', text: '待导入比特流' };
+	if (st === 'absent_hw')
+		return { tone: 'muted', text: '空焊/未检出硬件' };
+	if (st === 'verify_failed' || st === 'load_failed')
+		return { tone: 'err', text: '活检失败 (' + st + ')' };
+	return { tone: 'muted', text: st };
+}
+
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
 		return;
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-fttr/zte-fttr.css') + '?v=1.0.2';
+	link.href = L.resource('zte-fttr/zte-fttr.css') + '?v=1.0.3';
 	document.head.appendChild(link);
 }
 
@@ -277,7 +337,7 @@ function upstreamWavelength(mode) {
 	return '1310/1490nm';
 }
 
-/* End-to-End SVG Topology: [运营商 OLT] ==上行 PON==> [G7615AV5 主网关] ==下行 FTTR==> [分光器] ==> [从光猫 #0..#15] */
+/* End-to-End SVG Topology: [运营商 OLT] ==上行 PON==> [FTTR 主网关] ==下行 FTTR==> [分光器] ==> [从光猫 #0..#15] */
 function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	var up = data.upstream_pon || {};
 	var olt = data.olt || {};
@@ -291,7 +351,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		'viewBox': '0 0 980 ' + height
 	});
 
-	/* 1. Upstream ISP OLT -> Master G7615AV5 */
+	/* 1. Upstream ISP OLT -> Master Gateway */
 	var upColor = up.online ? 'var(--zfttr-ok)' : 'var(--zfttr-warn)';
 	svg.appendChild(svgEl('line', {
 		x1: 165, y1: midY, x2: 270, y2: midY,
@@ -319,17 +379,21 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		svgEl('text', { x: 92, y: midY + 24, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ upWaveTxt ])
 	]));
 
-	/* 2. Master G7615AV5 Box */
+	/* 2. Master Gateway Box (dynamic ZX279132 FPGA OLT vs ZX279201 OLT) */
 	var oltColor = olt.laser_on ? 'var(--zfttr-accent)' : 'var(--zfttr-muted)';
+	var bobName = olt.bob_chip || 'UX3326';
+	var chipSub = olt.is_fpga132 ?
+		('ZX279132 FPGA OLT + ' + bobName + ' (fttr0)') :
+		('ZX279201 OLT + ' + bobName + ' (fttr0)');
 	svg.appendChild(svgEl('g', {}, [
 		svgEl('rect', {
 			x: 270, y: midY - 44, width: 205, height: 88, rx: 12,
 			fill: 'var(--zfttr-surface)', stroke: oltColor, 'stroke-width': 2.2
 		}),
-		svgEl('text', { x: 372, y: midY - 20, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 13, 'font-weight': 700 }, [ data.board_model || 'G7615AV5 主网关' ]),
-		svgEl('text', { x: 372, y: midY - 2, 'text-anchor': 'middle', fill: 'var(--zfttr-accent)', 'font-size': 11, 'font-weight': 600 }, [ 'ZX279201 OLT + UX3326 (fttr0)' ]),
+		svgEl('text', { x: 372, y: midY - 20, 'text-anchor': 'middle', fill: 'var(--zfttr-text)', 'font-size': 13, 'font-weight': 700 }, [ data.board_model || (olt.is_fpga132 ? 'G7615 主网关' : 'G7615AV5 主网关') ]),
+		svgEl('text', { x: 372, y: midY - 2, 'text-anchor': 'middle', fill: 'var(--zfttr-accent)', 'font-size': 11, 'font-weight': 600 }, [ chipSub ]),
 		svgEl('text', { x: 372, y: midY + 15, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 11 }, [ '1490nm TX: ' + fmtDbm(olt.tx_dbm) ]),
-		svgEl('text', { x: 372, y: midY + 31, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ '0-CPU ZFP+0x0c | 在线 ' + (olt.online_count || 0) + ' 台' ])
+		svgEl('text', { x: 372, y: midY + 31, 'text-anchor': 'middle', fill: 'var(--zfttr-muted)', 'font-size': 10.5 }, [ 'SDT 13 (0x0d) | 在线 ' + (olt.online_count || 0) + ' 台' ])
 	]));
 
 	/* Trunk Fiber Master -> 1:N Optical Splitter */
@@ -466,6 +530,9 @@ return baseclass.extend({
 	saveOnu: callSaveOnu,
 	deleteOnu: callDeleteOnu,
 	oltAction: callOltAction,
+	activateFpgaFirmware: callActivateFpgaFirmware,
+	uploadAndActivateFpga: uploadAndActivateFpga,
+	fpgaStateInfo: fpgaStateInfo,
 	fmtDbm: fmtDbm,
 	fmtBytes: fmtBytes,
 	offlineText: offlineText,

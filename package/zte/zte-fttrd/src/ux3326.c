@@ -196,6 +196,10 @@ static uint32_t read_be32_file(const char *path, bool *ok)
 static int ux3326_find_i2c_bus(void)
 {
 	const char *dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/spi@14f05000/fpga-olt@0/zte,fttr-i2c",
+		"/proc/device-tree/soc/spi@14f05000/fpga-olt@0/zte,fttr-i2c",
+		"/sys/firmware/devicetree/base/soc/ssp@14f05000/fpga-olt@0/zte,fttr-i2c",
+		"/proc/device-tree/soc/ssp@14f05000/fpga-olt@0/zte,fttr-i2c",
 		"/sys/firmware/devicetree/base/soc/spi@14f05000/ethernet-switch@0/zte,fttr-i2c",
 		"/proc/device-tree/soc/spi@14f05000/ethernet-switch@0/zte,fttr-i2c",
 		"/sys/firmware/devicetree/base/soc/ssp@14f05000/ethernet-switch@0/zte,fttr-i2c",
@@ -285,6 +289,8 @@ static bool ux3326_read_dt_str(const char *path, char *buf, size_t len)
 enum fttr_bob_chip ux3326_detect_chip(void)
 {
 	static const char * const nodes[] = {
+		"/sys/firmware/devicetree/base/soc/spi@14f05000/fpga-olt@0",
+		"/proc/device-tree/soc/spi@14f05000/fpga-olt@0",
 		"/sys/firmware/devicetree/base/soc/spi@14f05000/ethernet-switch@0",
 		"/sys/firmware/devicetree/base/soc/ssp@14f05000/ethernet-switch@0",
 		"/sys/firmware/devicetree/base/soc/spi@10e06000/ethernet-switch@0",
@@ -329,7 +335,7 @@ const char *ux3326_chip_name(uint8_t chip)
 
 static void ux3326_hw_reset(struct fttr_ctx *ctx)
 {
-	if (ctx->periph_fd >= 0 &&
+	if (!ctx->is_fpga132 && ctx->periph_fd >= 0 &&
 	    zx201_reg_write(ctx, ZX201_REG_GPIO_OUT, 0U) == 0) {
 		msleep(11);
 		(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
@@ -621,7 +627,8 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 		NULL
 	};
 	static const char * const mtd_parts[] = {
-		"parameter tags", "parameter_tags", "tagparam", "GN25L95_datas", "usercfg", NULL
+		"parameter tags", "parameter_tags", "tagparam", "GN25L95_datas",
+		"usercfg", "wlan", "wlan_ext", "others", NULL
 	};
 	static const char * const ini_rel_names[] = {
 		"GN28L95_datas_backup/UX3326.ini",
@@ -1053,7 +1060,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 	 * boot and miniolt_power=0, and does not re-raise it on power-on.
 	 * Avoid pulsing reset if BIT(6) is already HIGH (live restart, #130).
 	 */
-	if (ctx->periph_fd >= 0) {
+	if (!ctx->is_fpga132 && ctx->periph_fd >= 0) {
 		uint32_t gpio_cur = 0;
 		if (zx201_reg_read(ctx, ZX201_REG_GPIO_OUT, &gpio_cur) == 0 &&
 		    !(gpio_cur & ZX201_UX3326_RST_N_BIT)) {

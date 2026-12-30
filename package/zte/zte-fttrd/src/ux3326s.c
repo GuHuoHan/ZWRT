@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "zte_fttrd.h"
+#include "fpga132_olt.h"
 
 /* bob_ux3326s.bin: 256 B blocks, LUTs as big-endian 16-bit words */
 #define UX3326S_OFF_LOWER	0x0100U	/* 108 B -> lower page 0x00..0x6b */
@@ -193,11 +194,19 @@ const char *ux3326s_cal_problem(const struct ux3326_ctx *b)
 	return NULL;
 }
 
-/* The ZX279201 must hold TX_DIS before anything is written to the BOSA */
+/* The OLT must hold optical TX off before anything is written to the BOSA */
 static bool s_laser_dark(struct fttr_ctx *ctx)
 {
 	uint32_t v = 0;
 
+	if (ctx->is_fpga132) {
+		if (!ctx->hw_ready && ctx->periph_fd < 0)
+			return true;
+		if (fpga132_olt_is_laser_dark(ctx, NULL))
+			return true;
+		(void)fpga132_olt_set_laser(ctx, false);
+		return fpga132_olt_is_laser_dark(ctx, NULL);
+	}
 	if (ctx->periph_fd < 0)
 		return false;
 	if (zx201_reg_read(ctx, ZX201_REG_TX_DIS, &v) == 0 && (v & 1U))
@@ -208,6 +217,10 @@ static bool s_laser_dark(struct fttr_ctx *ctx)
 
 static void s_hw_reset(struct fttr_ctx *ctx)
 {
+	if (ctx->is_fpga132) {
+		msleep(UX3326S_RESET_HIGH_MS);
+		return;
+	}
 	(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT, 0U);
 	msleep(UX3326S_RESET_LOW_MS);
 	(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT, ZX201_UX3326_RST_N_BIT);
@@ -480,11 +493,17 @@ static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
 	struct ux3326_ctx *b = &ctx->bosa;
 
 	b->por_hits = 0;
-	(void)zx201_olt_set_laser(ctx, false);
+	if (ctx->is_fpga132)
+		(void)fpga132_olt_set_laser(ctx, false);
+	else
+		(void)zx201_olt_set_laser(ctx, false);
 	if (++b->reloads > UX3326S_MAX_RELOADS) {
 		b->calibrated = false;
 		b->i2c_fault = false;
-		zx201_olt_drop_onus(ctx);
+		if (ctx->is_fpga132)
+			fpga132_olt_drop_onus(ctx);
+		else
+			zx201_olt_drop_onus(ctx);
 		fttr_sync_datapath_sysfs(ctx, true);
 		fprintf(stderr, "zte-fttrd: ux3326s %s again; laser stays off until restart\n", why);
 		return false;
@@ -493,15 +512,23 @@ static bool s_reload(struct fttr_ctx *ctx, bool relight, const char *why)
 		why, b->reloads);
 	s_hw_reset(ctx);
 	if (s_program(ctx) != 0) {
-		zx201_olt_drop_onus(ctx);
+		if (ctx->is_fpga132)
+			fpga132_olt_drop_onus(ctx);
+		else
+			zx201_olt_drop_onus(ctx);
 		fttr_sync_datapath_sysfs(ctx, true);
 		fprintf(stderr, "zte-fttrd: ux3326s reload failed; laser stays off\n");
 		return false;
 	}
 	if (relight) {
 		/* The slaves lost the downstream: a fresh start, not a relock */
-		zx201_olt_relock_reset(ctx);
-		(void)zx201_olt_set_laser(ctx, true);
+		if (ctx->is_fpga132) {
+			fpga132_olt_relock_reset(ctx);
+			(void)fpga132_olt_set_laser(ctx, true);
+		} else {
+			zx201_olt_relock_reset(ctx);
+			(void)zx201_olt_set_laser(ctx, true);
+		}
 	}
 	return true;
 }
@@ -524,8 +551,13 @@ static void s_i2c_fault(struct fttr_ctx *ctx)
 	 * out: drop them now, as zx201_olt_laser_lease_lost() does, so the
 	 * datapath and status do not keep them online.
 	 */
-	zx201_olt_drop_onus(ctx);
-	(void)zx201_olt_set_laser(ctx, false);
+	if (ctx->is_fpga132) {
+		fpga132_olt_drop_onus(ctx);
+		(void)fpga132_olt_set_laser(ctx, false);
+	} else {
+		zx201_olt_drop_onus(ctx);
+		(void)zx201_olt_set_laser(ctx, false);
+	}
 	fttr_sync_datapath_sysfs(ctx, true);
 	fprintf(stderr, "zte-fttrd: ux3326s: no I2C answer in %u polls in a row; BoB fault, "
 		"laser off until it answers and is loaded again\n", b->i2c_fails);
