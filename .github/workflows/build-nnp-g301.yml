@@ -89,8 +89,6 @@ jobs:
           CONFIG_PACKAGE_zte-loopd=y
           CONFIG_PACKAGE_mcfast=y
           CFG
-          echo 'CONFIG_DEVEL=y' >> .config
-          echo 'CONFIG_BPF_TOOLCHAIN_HOST=y' >> .config
           sed -i 's/^          //' .config
           cp .config .config.requested
           make defconfig
