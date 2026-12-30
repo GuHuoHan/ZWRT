@@ -36,6 +36,9 @@
 
 #include "zte_nnp_woe_core.h"
 
+static u8 zte_wed_map_phy_to_woe_band(const struct zte_nnp_woe_dev *w,
+				      u8 phy_band);
+
 /* Standard WFDMA Ring Register Offsets (`BASE=0x00, CNT=0x04, CIDX=0x08, DIDX=0x0c`) */
 #define ZTE_WFDMA_RING_CIDX_OFF		0x08U
 #define ZTE_WFDMA_RING_DIDX_OFF		0x0cU
@@ -187,6 +190,26 @@ static int zte_nnp_wed_attach(struct mtk_wed_device *dev) __releases(RCU)
 		w->bands[base_band].pcie_bar0_bus_base = bar0_bus;
 		span_start = w->bands[base_band].token_start;
 		span_end = (u16)(span_start + w->bands[base_band].token_count);
+		/*
+		 * 4-core ZX279132 2-HIF (G7615AV5 / SR7420): align WOE IRQ
+		 * affinity hints with `wifi-affinity.sh` (woe0->CPU2, woe1->CPU3).
+		 */
+		if (w->is_zx279132 && num_online_cpus() >= 4) {
+			unsigned int b;
+
+			for (b = 0U; b < w->max_bands && b < 2U; ++b) {
+				unsigned int cpu = b ? 3U : 2U;
+
+				if (w->tx_irq_ok[b] && w->tx_irqs[b] > 0)
+					irq_set_affinity_hint(
+						(unsigned int)w->tx_irqs[b],
+						cpumask_of(cpu));
+				if (w->rx_irq_ok[b] && w->rx_irqs[b] > 0)
+					irq_set_affinity_hint(
+						(unsigned int)w->rx_irqs[b],
+						cpumask_of(cpu));
+			}
+		}
 	} else {
 		mutex_unlock(&w->lease_lock);
 		ret = -ENOSPC;
@@ -537,9 +560,15 @@ static int zte_nnp_wed_msg_update(struct mtk_wed_device *dev, int cmd_id,
 	if (cmd_id == MTK_WED_MSG_WIRED_PRESSURE) {
 		struct zte_wed_wired_pressure_msg *rep = data;
 		struct nnp_wifi_wired_pressure wp;
+		u8 band_pct[4] = {};
+		u32 max_pct = 0U;
+		struct mtk_wed_device *prim_wed, *hif2_wed;
+		unsigned int bi, num_bands;
 		int ret;
 
-		if (!w || !rep || len != (int)sizeof(*rep))
+		if (!w || !rep ||
+		    (len != ZTE_WED_WIRED_PRESSURE_V1_LEN &&
+		     len != (int)sizeof(*rep)))
 			return -EINVAL;
 		ret = nnp_wifi_get_wired_pressure(&wp);
 		if (ret)
@@ -550,17 +579,49 @@ static int zte_nnp_wed_msg_update(struct mtk_wed_device *dev, int cmd_id,
 		rep->tx_pause = wp.tx_pause;
 		rep->rx_pause = wp.rx_pause;
 		rep->pressure_level = wp.pressure_level;
-		{
-			u32 tot_inf = 0U;
-			unsigned int bi;
 
-			for (bi = 0U; bi < w->active_num_bands &&
-			     bi < w->max_bands; ++bi) {
-				if (w->bands[bi].attached &&
-				    w->bands[bi].wed == dev)
-					tot_inf += READ_ONCE(w->bands[bi].tok_inflight);
+		prim_wed = READ_ONCE(w->primary_wed);
+		hif2_wed = READ_ONCE(w->hif2_wed);
+		num_bands = min_t(unsigned int,
+				  READ_ONCE(w->active_num_bands), w->max_bands);
+		for (bi = 0U; bi < num_bands; ++bi) {
+			struct zte_nnp_woe_band_ctx *bc = &w->bands[bi];
+			struct mtk_wed_device *bc_wed;
+			u32 cap, inf, pct;
+
+			if (!READ_ONCE(bc->attached))
+				continue;
+			bc_wed = READ_ONCE(bc->wed);
+			/*
+			 * `mt76_wed_get_wired_pressure()` always queries
+			 * `primary_wed`; include sibling `hif2_wed` bands so
+			 * 2-HIF 5G/6G bands are never blind to HoL pressure.
+			 */
+			if (bc_wed != dev &&
+			    !(dev == prim_wed && hif2_wed && bc_wed == hif2_wed))
+				continue;
+			cap = READ_ONCE(bc->token_count);
+			if (!cap)
+				continue;
+			inf = zte_nnp_woe_band_live_inflight(bc);
+			pct = min_t(u32, 100U, (inf * 100U) / cap);
+			if (bi < ARRAY_SIZE(band_pct))
+				band_pct[bi] = (u8)pct;
+			if (pct > max_pct)
+				max_pct = pct;
+		}
+		rep->tok_pressure = (u8)max_pct;
+		if (len >= (int)sizeof(*rep)) {
+			memset(rep->band_tok_pressure, 0,
+			       sizeof(rep->band_tok_pressure));
+			for (bi = 0U; bi < num_bands &&
+			     bi < ARRAY_SIZE(rep->band_tok_pressure); ++bi) {
+				u8 woe_bi = zte_wed_map_phy_to_woe_band(w, (u8)bi);
+
+				if (woe_bi < ARRAY_SIZE(band_pct))
+					rep->band_tok_pressure[bi] =
+						band_pct[woe_bi];
 			}
-			rep->tok_pressure = (u8)min_t(u32, 255U, tot_inf >> 3);
 		}
 		WRITE_ONCE(w->wired_pressure_lvl, wp.pressure_level);
 		return 0;

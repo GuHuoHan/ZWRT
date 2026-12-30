@@ -847,6 +847,674 @@ static void test_v2_connac2_tokens_and_wire_abi(void)
 	printf("[PASS] V2 Connac2 [4096..8191] tokens + 16B wire ABI + RSSI hysteresis\n");
 }
 
+/* ==================== G100 P0: tok_pressure %, token_active_stas & 5-topology AQL/PLCR ==================== */
+
+#define SIM_TOK_ACTIVE_THR	8U
+#define SIM_SAMPLE_MS		250U
+#define SIM_HOLD_MS		600U
+#define SIM_MIN_BYTES		(192U * 1024U)
+#define SIM_MIN_AIR_US		15000U
+#define SIM_HI_PCT		55U
+#define SIM_LO_PCT		35U
+#define SIM_SEV_PCT		80U
+#define SIM_SEV_LO_PCT		60U
+#define SIM_PRESS_HOLD_MS	3000U
+#define SIM_SEV_DEFER_MS	500U
+#define SIM_SLOW_PHY_100K	3000U
+#define SIM_REL_SLOW_ENTER_PCT	45U
+#define SIM_REL_SLOW_EXIT_PCT	55U
+#define SIM_SLOW_MIN_KBPS	2000U
+#define SIM_SLOW_CAP_KBPS	250000U
+#define SIM_MAX_CAP_KBPS	2500000U
+#define SIM_MIN_PKTS		192U
+
+struct sim_wed_band {
+	bool attached;
+	uint8_t wed_id; /* 1=primary_wed, 2=hif2_wed */
+	uint32_t inf;
+	uint32_t cap;
+};
+
+static uint8_t sim_calc_tok_pressure(const struct sim_wed_band bands[4],
+				     uint8_t num_bands, uint8_t query_wed,
+				     uint8_t prim_wed, uint8_t hif2_wed,
+				     uint8_t out_band_pct[4])
+{
+	uint32_t max_pct = 0U;
+
+	memset(out_band_pct, 0, 4);
+	for (unsigned int bi = 0U; bi < num_bands && bi < 4U; ++bi) {
+		const struct sim_wed_band *bc = &bands[bi];
+		uint32_t pct;
+
+		if (!bc->attached || !bc->cap)
+			continue;
+		if (bc->wed_id != query_wed &&
+		    !(query_wed == prim_wed && hif2_wed && bc->wed_id == hif2_wed))
+			continue;
+		pct = (bc->inf * 100U) / bc->cap;
+		if (pct > 100U)
+			pct = 100U;
+		out_band_pct[bi] = (uint8_t)pct;
+		if (pct > max_pct)
+			max_pct = pct;
+	}
+	return (uint8_t)max_pct;
+}
+
+struct sw_tok_sim {
+	uint16_t wcid_cnt[16];
+	uint16_t active_stas;
+};
+
+static uint16_t sw_tok_expected_active(const struct sw_tok_sim *t)
+{
+	uint16_t exp = 0U;
+	for (unsigned int i = 0U; i < 16U; ++i)
+		if (t->wcid_cnt[i] >= SIM_TOK_ACTIVE_THR)
+			exp++;
+	return exp;
+}
+
+static void sw_tok_consume(struct sw_tok_sim *t, uint16_t w)
+{
+	if (++t->wcid_cnt[w] == SIM_TOK_ACTIVE_THR)
+		t->active_stas++;
+	assert(t->active_stas == sw_tok_expected_active(t));
+}
+
+static void sw_tok_release(struct sw_tok_sim *t, uint16_t w)
+{
+	assert(t->wcid_cnt[w] > 0U);
+	uint16_t rem = --t->wcid_cnt[w];
+	if (rem == SIM_TOK_ACTIVE_THR - 1U && t->active_stas > 0U)
+		t->active_stas--;
+	assert(t->active_stas == sw_tok_expected_active(t));
+}
+
+static void sw_tok_put_txwi(struct sw_tok_sim *t, uint16_t w)
+{
+	assert(t->wcid_cnt[w] > 0U);
+	if (t->wcid_cnt[w]-- == SIM_TOK_ACTIVE_THR && t->active_stas > 0U)
+		t->active_stas--;
+	assert(t->active_stas == sw_tok_expected_active(t));
+}
+
+static void sw_tok_cleanup(struct sw_tok_sim *t, uint16_t w)
+{
+	if (t->wcid_cnt[w] > 0U) {
+		uint16_t prev = t->wcid_cnt[w];
+		t->wcid_cnt[w] = 0U;
+		if (prev >= SIM_TOK_ACTIVE_THR && t->active_stas > 0U)
+			t->active_stas--;
+	}
+	assert(t->active_stas == sw_tok_expected_active(t));
+}
+
+struct p0_sta {
+	bool assoc, in_ps, weak_link, seeded, woe_rel_slow;
+	uint32_t phy_100k, tx_pkts, plcr_kbps;
+	uint64_t tx_bytes, tx_air, prev_bytes, prev_air;
+	uint32_t prev_pkts;
+	uint32_t sample_ms, active_ms;
+	bool has_active_ts;
+};
+
+struct p0_band {
+	bool high_press, severe_press;
+	uint32_t last_eval_ms;
+	uint32_t high_hold_until_ms;
+	uint32_t sev_since_ms;
+	bool eval_seeded;
+	uint32_t plcr_upd;
+	struct p0_sta stas[6];
+};
+
+static void p0_maint_step_ex(struct p0_band *b, uint32_t now_ms,
+			     uint8_t tok_press, uint8_t wpress,
+			     bool is_mt7915_chip)
+{
+	uint16_t active_stas = 0U, slow_active = 0U;
+	uint32_t max_active_phy = 0U, min_active_phy = 0U, min_rel_slow_phy = 0U;
+	bool has_active_plcr = false, run_aql = false;
+
+	for (unsigned int i = 0U; i < 6U; ++i) {
+		struct p0_sta *s = &b->stas[i];
+		if (!s->assoc)
+			continue;
+		if (!s->seeded || (now_ms - s->sample_ms) > SIM_HOLD_MS * 2U) {
+			s->prev_bytes = s->tx_bytes;
+			s->prev_air = s->tx_air;
+			s->prev_pkts = s->tx_pkts;
+			s->sample_ms = now_ms;
+			s->seeded = true;
+		} else if ((now_ms - s->sample_ms) >= SIM_SAMPLE_MS) {
+			uint64_t d_b = (s->tx_bytes >= s->prev_bytes) ?
+				       (s->tx_bytes - s->prev_bytes) : 0ULL;
+			uint64_t d_air = (s->tx_air >= s->prev_air) ?
+					 (s->tx_air - s->prev_air) : s->tx_air;
+			uint32_t d_p = s->tx_pkts - s->prev_pkts;
+			bool pkt_act = is_mt7915_chip && (d_p >= SIM_MIN_PKTS);
+			s->prev_bytes = s->tx_bytes;
+			s->prev_air = s->tx_air;
+			s->prev_pkts = s->tx_pkts;
+			s->sample_ms = now_ms;
+			if (d_b >= SIM_MIN_BYTES || d_air >= SIM_MIN_AIR_US || pkt_act) {
+				s->active_ms = now_ms;
+				s->has_active_ts = true;
+			}
+		}
+		if (s->plcr_kbps != 0U && s->plcr_kbps != 512U)
+			has_active_plcr = true;
+		if (!s->in_ps && s->has_active_ts &&
+		    (now_ms - s->active_ms) < SIM_HOLD_MS) {
+			active_stas++;
+			if (s->phy_100k > 0U) {
+				if (s->phy_100k > max_active_phy)
+					max_active_phy = s->phy_100k;
+				if (!min_active_phy || s->phy_100k < min_active_phy)
+					min_active_phy = s->phy_100k;
+				if (s->woe_rel_slow &&
+				    (!min_rel_slow_phy ||
+				     s->phy_100k < min_rel_slow_phy))
+					min_rel_slow_phy = s->phy_100k;
+			}
+			if ((s->phy_100k > 0U && s->phy_100k <= SIM_SLOW_PHY_100K) ||
+			    s->weak_link)
+				slow_active++;
+		}
+	}
+
+	if (active_stas >= 2U && max_active_phy > 0U) {
+		if ((min_active_phy > 0U &&
+		     (uint64_t)min_active_phy * 100ULL <=
+		     (uint64_t)max_active_phy * SIM_REL_SLOW_ENTER_PCT) ||
+		    (min_rel_slow_phy > 0U &&
+		     (uint64_t)min_rel_slow_phy * 100ULL <=
+		     (uint64_t)max_active_phy * SIM_REL_SLOW_EXIT_PCT))
+			slow_active++;
+	}
+
+	if (active_stas < 2U) {
+		b->high_press = false;
+		b->severe_press = false;
+		b->high_hold_until_ms = 0U;
+		b->sev_since_ms = 0U;
+	} else {
+		if (tok_press >= SIM_HI_PCT || wpress >= 1U) {
+			uint32_t hold_end = now_ms + SIM_PRESS_HOLD_MS;
+
+			b->high_press = true;
+			b->high_hold_until_ms = hold_end ? hold_end : 1U;
+		} else if (tok_press < SIM_LO_PCT && wpress == 0U &&
+			   (!b->high_hold_until_ms ||
+			    (int32_t)(now_ms - b->high_hold_until_ms) >= 0)) {
+			b->high_press = false;
+			b->high_hold_until_ms = 0U;
+		}
+
+		if (wpress >= 2U) {
+			b->severe_press = true;
+			b->sev_since_ms = 0U;
+		} else if (tok_press >= SIM_SEV_PCT) {
+			if (b->severe_press || slow_active == 0U) {
+				b->severe_press = true;
+				b->sev_since_ms = 0U;
+			} else if (!b->sev_since_ms) {
+				b->sev_since_ms = now_ms ? now_ms : 1U;
+			} else if ((int32_t)(now_ms - (b->sev_since_ms + SIM_SEV_DEFER_MS)) >= 0) {
+				b->severe_press = true;
+				b->sev_since_ms = 0U;
+			}
+		} else {
+			b->sev_since_ms = 0U;
+			if (tok_press < SIM_SEV_LO_PCT)
+				b->severe_press = false;
+		}
+	}
+
+	uint32_t period = (has_active_plcr || (active_stas >= 2U && b->high_press)) ?
+			  250U : 500U;
+	if (!b->eval_seeded || (now_ms - b->last_eval_ms) >= period) {
+		run_aql = true;
+		b->last_eval_ms = now_ms;
+		b->eval_seeded = true;
+	}
+	if (!run_aql)
+		return;
+
+	for (unsigned int i = 0U; i < 6U; ++i) {
+		struct p0_sta *s = &b->stas[i];
+		if (!s->assoc || s->plcr_kbps == 512U) {
+			s->woe_rel_slow = false;
+			continue;
+		}
+		bool sta_act = !s->in_ps && s->has_active_ts &&
+			       (now_ms - s->active_ms) < SIM_HOLD_MS;
+		uint32_t rel_pct = s->woe_rel_slow ?
+				   SIM_REL_SLOW_EXIT_PCT : SIM_REL_SLOW_ENTER_PCT;
+		bool is_abs_slow = (s->phy_100k > 0U &&
+				    s->phy_100k <= SIM_SLOW_PHY_100K) ||
+				   s->weak_link;
+		bool is_rel_slow = (active_stas >= 2U && s->phy_100k > 0U &&
+				    max_active_phy > 0U &&
+				    (uint64_t)s->phy_100k * 100ULL <=
+				    (uint64_t)max_active_phy * rel_pct);
+		bool is_slow = is_abs_slow || is_rel_slow;
+		uint32_t target = 0U;
+
+		if (sta_act && active_stas >= 2U && b->high_press) {
+			uint32_t base = s->phy_100k ? (s->phy_100k * 80U) : 200000U;
+			uint32_t min_kbps = is_abs_slow ? SIM_SLOW_MIN_KBPS : 10000U;
+			uint32_t slow_cap = is_abs_slow ? SIM_SLOW_CAP_KBPS : SIM_MAX_CAP_KBPS;
+			if (b->severe_press) {
+				uint32_t cap = is_slow ? slow_cap : SIM_MAX_CAP_KBPS;
+				target = base / active_stas;
+				if (target < min_kbps)
+					target = min_kbps;
+				if (target > cap)
+					target = cap;
+				if (wpress >= 2U)
+					target = (target >> 1) < min_kbps ? min_kbps : (target >> 1);
+			} else if (is_slow && slow_active > 0U) {
+				target = base / active_stas;
+				if (target < min_kbps)
+					target = min_kbps;
+				if (target > slow_cap)
+					target = slow_cap;
+			}
+		}
+
+		if (target > 0U) {
+			uint32_t cur = s->plcr_kbps;
+			uint32_t diff = target > cur ? (target - cur) : (cur - target);
+			if (!cur || diff > (cur / 6U)) {
+				s->plcr_kbps = target;
+				b->plcr_upd++;
+			}
+			if (s->plcr_kbps != 0U)
+				s->woe_rel_slow = is_rel_slow;
+		} else {
+			s->woe_rel_slow = false;
+			if (s->plcr_kbps != 0U) {
+				s->plcr_kbps = 0U;
+				b->plcr_upd++;
+			}
+		}
+	}
+}
+
+static void p0_maint_step(struct p0_band *b, uint32_t now_ms,
+			  uint8_t tok_press, uint8_t wpress)
+{
+	p0_maint_step_ex(b, now_ms, tok_press, wpress, false);
+}
+
+static void test_g100_p0_tok_pressure_and_5_topologies(void)
+{
+	/* 1) Per-band tok_pressure [0..100]% (1-HIF isolation + 2-HIF visibility) */
+	uint8_t bp[4] = {0};
+	struct sim_wed_band h1_bands[4] = {
+		{ .attached = true, .wed_id = 1, .inf = 0U, .cap = 2048U },
+		{ .attached = true, .wed_id = 1, .inf = 128U, .cap = 2048U },
+	};
+	assert(sim_calc_tok_pressure(h1_bands, 2U, 1U, 1U, 0U, bp) == 6U);
+	assert(bp[0] == 0U && bp[1] == 6U);
+	/* 1-HIF cross-band isolation: 2.4G HoL (92%) MUST NOT pollute 5G band_pct[1] (6%) */
+	h1_bands[0].inf = 1900U;
+	assert(sim_calc_tok_pressure(h1_bands, 2U, 1U, 1U, 0U, bp) == 92U);
+	assert(bp[0] == 92U && bp[1] == 6U);
+	/* 2-HIF visibility: querying primary_wed (1) MUST see hif2_wed (2) Band 1 (58%) */
+	struct sim_wed_band h2_bands[4] = {
+		{ .attached = true, .wed_id = 1, .inf = 0U, .cap = 2048U },
+		{ .attached = true, .wed_id = 2, .inf = 1200U, .cap = 2048U },
+	};
+	assert(sim_calc_tok_pressure(h2_bands, 2U, 1U, 1U, 2U, bp) == 58U);
+	assert(bp[0] == 0U && bp[1] == 58U);
+	/* Zero-capacity band must not divide by zero */
+	h2_bands[2] = (struct sim_wed_band){ .attached = true, .wed_id = 2, .inf = 100U, .cap = 0U };
+	assert(sim_calc_tok_pressure(h2_bands, 3U, 1U, 1U, 2U, bp) == 58U);
+	assert(bp[2] == 0U);
+
+	/* 2) MT76_TOKEN_ACTIVE_THR=8 invariant across all 4 tx.c paths */
+	struct sw_tok_sim ts = {0};
+	for (int k = 0; k < 7; ++k)
+		sw_tok_consume(&ts, 1U);
+	assert(ts.active_stas == 0U);
+	/* Cleanup while count < 8 must NOT underflow or decrement active_stas */
+	sw_tok_consume(&ts, 2U);
+	sw_tok_cleanup(&ts, 2U);
+	assert(ts.active_stas == 0U);
+	sw_tok_consume(&ts, 1U); /* reaches 8 -> active_stas == 1 */
+	assert(ts.active_stas == 1U);
+	for (int k = 0; k < 8; ++k)
+		sw_tok_consume(&ts, 3U); /* STA 3 reaches 8 -> active_stas == 2 */
+	assert(ts.active_stas == 2U);
+	sw_tok_release(&ts, 1U); /* 8 -> 7 -> active_stas == 1 */
+	assert(ts.active_stas == 1U);
+	sw_tok_consume(&ts, 1U); /* 7 -> 8 -> active_stas == 2 */
+	sw_tok_put_txwi(&ts, 1U); /* 8 -> 7 -> active_stas == 1 */
+	assert(ts.active_stas == 1U);
+	sw_tok_cleanup(&ts, 3U); /* 8 -> 0 -> active_stas == 0 */
+	assert(ts.active_stas == 0U);
+
+	/* 3) Topology 1 & 2: 1 fast 160MHz STA (2401 Mbps) + 4 idle heartbeat STAs */
+	struct p0_band b = {0};
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	for (unsigned int i = 1U; i <= 4U; ++i)
+		b.stas[i] = (struct p0_sta){ .assoc = true, .phy_100k = 12010U };
+
+	for (uint32_t t = 100U; t <= 5000U; t += 100U) {
+		b.stas[0].tx_bytes += 23000000ULL; /* ~1.84 Gbps */
+		b.stas[0].tx_air += 75000ULL;
+		/* Idle STAs send 2 keepalive packets/tick + 15s WA burst + ADM clear */
+		for (unsigned int i = 1U; i <= 4U; ++i) {
+			b.stas[i].tx_bytes += 256ULL;
+			b.stas[i].tx_air = (t == 2500U) ? 100ULL : (b.stas[i].tx_air + 120ULL);
+			if (t == 1500U)
+				b.stas[i].tx_pkts += 240U; /* 15s WA delayed dump */
+		}
+		p0_maint_step(&b, t, 15U, 0U);
+		for (unsigned int i = 0U; i <= 4U; ++i)
+			assert(b.stas[i].plcr_kbps == 0U);
+	}
+	assert(b.plcr_upd == 0U);
+
+	/* 4) Topology 3: 2 fast 160MHz STAs -> 0 PLCR below 80%, >800M under severe >=80%, <300ms release */
+	b.stas[1].phy_100k = 24010U;
+	for (uint32_t t = 5100U; t <= 6000U; t += 100U) {
+		b.stas[0].tx_bytes += 11000000ULL;
+		b.stas[0].tx_air += 40000ULL;
+		b.stas[1].tx_bytes += 11000000ULL;
+		b.stas[1].tx_air += 40000ULL;
+		p0_maint_step(&b, t, 35U, 0U);
+		assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+	}
+	/* Extreme 85% pool flood: proportional 960.4 Mbps (> 800 Mbps old hard cap!) */
+	for (uint32_t t = 6100U; t <= 6500U; t += 100U) {
+		b.stas[0].tx_bytes += 11000000ULL;
+		b.stas[1].tx_bytes += 11000000ULL;
+		p0_maint_step(&b, t, 85U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 960400U && b.stas[1].plcr_kbps == 960400U);
+	/* Pressure drops to 30% -> cleared to 0 within <= 300ms (250ms eval tick)! */
+	for (uint32_t t = 6600U; t <= 6850U; t += 100U) {
+		b.stas[0].tx_bytes += 11000000ULL;
+		b.stas[1].tx_bytes += 11000000ULL;
+		p0_maint_step(&b, t, 30U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+
+	/* 5) Topology 4: 1 fast 160MHz STA + 1 slow 20MHz STA (144 Mbps PHY) under 58% HoL pressure */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 1440U };
+	for (uint32_t t = 100U; t <= 1000U; t += 100U) {
+		b.stas[0].tx_bytes += 18000000ULL;
+		b.stas[0].tx_air += 50000ULL;
+		b.stas[1].tx_bytes += 40000ULL; /* only 3.2 Mbps, but high airtime! */
+		b.stas[1].tx_air += 25000ULL;
+		p0_maint_step(&b, t, 58U, 0U);
+	}
+	/* Fast STA MUST have 0 PLCR cap; slow STA MUST be paced to 57.6 Mbps! */
+	assert(b.stas[0].plcr_kbps == 0U);
+	assert(b.stas[1].plcr_kbps == 57600U);
+	/* Hysteresis at 42% keeps slow STA smoothly paced without sawtooth */
+	b.stas[0].tx_bytes += 18000000ULL;
+	b.stas[1].tx_air += 25000ULL;
+	p0_maint_step(&b, 1300U, 42U, 0U);
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 57600U);
+	/* Slow STA stops transmitting -> after 600ms hold + 250ms tick, PLCR clears to 0! */
+	for (uint32_t t = 1400U; t <= 2200U; t += 100U) {
+		b.stas[0].tx_bytes += 22000000ULL;
+		p0_maint_step(&b, t, 12U, 0U);
+	}
+	assert(b.stas[1].plcr_kbps == 0U);
+
+	/* 6) Topology 5: 1 fast STA + 1 sleeping PS STA + PS wake / SER reset non-zero clear */
+	b.stas[1].in_ps = true;
+	b.stas[1].plcr_kbps = 512U;
+	for (uint32_t t = 2300U; t <= 3000U; t += 100U) {
+		b.stas[0].tx_bytes += 22000000ULL;
+		b.stas[1].tx_air += 30000ULL; /* ignored while in_ps */
+		p0_maint_step(&b, t, 60U, 0U);
+		assert(b.stas[0].plcr_kbps == 0U);
+	}
+	/* PS wake clears ANY non-zero plcr_kbps (512 or prior AQL) */
+	b.stas[1].in_ps = false;
+	if (b.stas[1].plcr_kbps != 0U)
+		b.stas[1].plcr_kbps = 0U;
+	assert(b.stas[1].plcr_kbps == 0U);
+
+	/* 7) Audit regressions: wpress=1 must NOT throttle fast STAs; 6M slow STA floor=2000; MT7915 vs MT7916 d_pkts */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	for (uint32_t t = 100U; t <= 1000U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 12000000ULL;
+		p0_maint_step(&b, t, 15U, 1U); /* light wired pressure */
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+	/* Escalating to wpress=2 enters severe_pressure and halves proportional cap */
+	for (uint32_t t = 1100U; t <= 1400U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 12000000ULL;
+		p0_maint_step(&b, t, 15U, 2U);
+	}
+	assert(b.stas[0].plcr_kbps == 480200U && b.stas[1].plcr_kbps == 480200U);
+
+	/* 6 Mbps weak-signal STA must be paced to 2400 kbps (not bumped to 10000 kbps) */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 60U, .weak_link = true };
+	for (uint32_t t = 100U; t <= 1000U; t += 100U) {
+		b.stas[0].tx_bytes += 18000000ULL;
+		b.stas[1].tx_air += 30000ULL;
+		p0_maint_step(&b, t, 58U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U);
+	assert(b.stas[1].plcr_kbps == 2400U);
+
+	/* MT7915 (non-MT7916) honors d_pkts >= 192 while MT7916 masks 15s WA burst */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24010U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 1440U };
+	for (uint32_t t = 100U; t <= 700U; t += 100U) {
+		b.stas[0].tx_bytes += 18000000ULL;
+		if (t == 400U)
+			b.stas[1].tx_pkts += 240U;
+		p0_maint_step_ex(&b, t, 58U, 0U, false); /* MT7916 masks d_pkts */
+	}
+	assert(b.stas[1].plcr_kbps == 0U);
+	b.stas[1].tx_pkts += 240U;
+	for (uint32_t t = 800U; t <= 1200U; t += 100U) {
+		b.stas[0].tx_bytes += 18000000ULL;
+		p0_maint_step_ex(&b, t, 58U, 0U, true); /* MT7915 honors d_pkts */
+	}
+	assert(b.stas[1].plcr_kbps == 57600U);
+
+	/* 8) Topology 8: Live G100 Round 3 3-STA heterogeneous 5G (2401.9M + 2161M + 648.5M) */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24019U }; /* Mac 160MHz */
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 21610U }; /* Phone 160MHz */
+	b.stas[2] = (struct p0_sta){ .assoc = true, .phy_100k = 6485U };  /* PC 80MHz MCS6 */
+	/* Seed active state for all 3 STAs */
+	for (uint32_t t = 100U; t <= 400U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 20U, 0U);
+	}
+	assert(b.plcr_upd == 0U);
+	/* Sudden 85% token burst: slow STA clamped to ~172.9 Mbps, fast STAs UNTHROTTLED! */
+	for (uint32_t t = 500U; t <= 700U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 85U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+	assert(b.stas[2].plcr_kbps == 172933U);
+	uint32_t upd_after_clamp = b.plcr_upd;
+	/* Token drains to 10%: 3000ms hold prevents 140<->1787 sawtooth (0 extra PLCR updates) */
+	for (uint32_t t = 800U; t <= 3500U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 2200000ULL;
+		p0_maint_step(&b, t, 10U, 0U);
+		assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+		assert(b.stas[2].plcr_kbps == 172933U);
+	}
+	assert(b.plcr_upd == upd_after_clamp);
+	/* After 3000ms hold expires (700 + 3000 = 3700ms) with low pressure -> cleanly releases */
+	for (uint32_t t = 3600U; t <= 4100U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 2200000ULL;
+		p0_maint_step(&b, t, 10U, 0U);
+	}
+	assert(b.stas[2].plcr_kbps == 0U);
+	/* Fast peers stop during hold -> slow STA releases IMMEDIATELY (without waiting 3000ms) */
+	for (uint32_t t = 4200U; t <= 4500U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 62U, 0U);
+	}
+	assert(b.stas[2].plcr_kbps == 172933U);
+	for (uint32_t t = 4600U; t <= 5500U; t += 100U) {
+		/* Only PC keeps downloading; Mac & Phone stop */
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 15U, 0U);
+	}
+	assert(b.stas[2].plcr_kbps == 0U);
+
+	/* 9) Relative-slow 45%/55% hysteresis + 80MHz MCS11 (1200.9M) non-false-positive */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24019U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 12009U }; /* 50% > 45% */
+	for (uint32_t t = 100U; t <= 1000U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 8000000ULL;
+		p0_maint_step(&b, t, 65U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+	/* Drop STA1 to 648.5M (27% <= 45%) -> enters slow clamp (259.4M > old 250M abs cap!) */
+	b.stas[1].phy_100k = 6485U;
+	for (uint32_t t = 1100U; t <= 1500U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 65U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 259400U);
+	/* Climb STA1 to 1200.9M (50% <= 55% exit) -> stays smoothly paced without drop-to-0 chatter */
+	b.stas[1].phy_100k = 12009U;
+	for (uint32_t t = 1600U; t <= 2000U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 8000000ULL;
+		p0_maint_step(&b, t, 20U, 0U);
+	}
+	assert(b.stas[1].plcr_kbps == 480360U);
+	/* Climb STA1 to 1441.2M (60% > 55%) -> immediately exits relative-slow clamp */
+	b.stas[1].phy_100k = 14412U;
+	for (uint32_t t = 2100U; t <= 2500U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 8000000ULL;
+		p0_maint_step(&b, t, 20U, 0U);
+	}
+	assert(b.stas[1].plcr_kbps == 0U);
+
+	/* 10) Sustained >=80% escalation safety net (>500ms) + fast-STA immediate release */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24019U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 21610U };
+	b.stas[2] = (struct p0_sta){ .assoc = true, .phy_100k = 6485U };
+	for (uint32_t t = 100U; t <= 400U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 20U, 0U);
+	}
+	/* Continuous 85% for 900ms (>= 500ms defer) -> escalates to severe_pressure */
+	for (uint32_t t = 500U; t <= 1400U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 85U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 640506U);
+	assert(b.stas[1].plcr_kbps == 576266U);
+	assert(b.stas[2].plcr_kbps == 172933U);
+	/* Pressure drops to 30% -> fast STAs clear within 250ms while slow STA stays smoothly held */
+	for (uint32_t t = 1500U; t <= 1800U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 2200000ULL;
+		p0_maint_step(&b, t, 30U, 0U);
+	}
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+	assert(b.stas[2].plcr_kbps == 172933U);
+
+	/* 11) Audit regressions:
+	 *  a) 85% single spike -> 65% dwell (10s) -> 81% single spike MUST NOT prematurely trip severe_pressure
+	 *  b) 2401.9M + 1200.9M (50% peer) after severe_pressure -> drop to 45% MUST release BOTH to 0 (no 55% lock-in)
+	 */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24019U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 21610U };
+	b.stas[2] = (struct p0_sta){ .assoc = true, .phy_100k = 6485U };
+	for (uint32_t t = 100U; t <= 400U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 20U, 0U);
+	}
+	/* Single tick 85% spike */
+	b.stas[0].tx_bytes += 12000000ULL;
+	b.stas[1].tx_bytes += 6000000ULL;
+	b.stas[2].tx_bytes += 4000000ULL;
+	p0_maint_step(&b, 500U, 85U, 0U);
+	assert(!b.severe_press && b.sev_since_ms == 500U);
+	/* Drop into [60%, 80%) band -> sev_since_ms MUST reset to 0 */
+	for (uint32_t t = 600U; t <= 2000U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 6000000ULL;
+		b.stas[2].tx_bytes += 4000000ULL;
+		p0_maint_step(&b, t, 65U, 0U);
+		assert(!b.severe_press && b.sev_since_ms == 0U);
+	}
+	/* Another isolated 81% spike -> MUST NOT prematurely enter severe_press */
+	b.stas[0].tx_bytes += 12000000ULL;
+	b.stas[1].tx_bytes += 6000000ULL;
+	b.stas[2].tx_bytes += 4000000ULL;
+	p0_maint_step(&b, 2100U, 81U, 0U);
+	assert(!b.severe_press && b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+
+	/* 2401.9M + 1200.9M (50%): severe_pressure -> drop to 45% releases BOTH */
+	memset(&b, 0, sizeof(b));
+	b.stas[0] = (struct p0_sta){ .assoc = true, .phy_100k = 24019U };
+	b.stas[1] = (struct p0_sta){ .assoc = true, .phy_100k = 12009U };
+	for (uint32_t t = 100U; t <= 600U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 8000000ULL;
+		p0_maint_step(&b, t, 85U, 0U);
+	}
+	assert(b.severe_press && b.stas[0].plcr_kbps == 960760U &&
+	       b.stas[1].plcr_kbps == 480360U);
+	assert(!b.stas[0].woe_rel_slow && !b.stas[1].woe_rel_slow);
+	/* Pressure drops to 45% (<60% sev_lo, >35% hi_lo so high_press stays true) */
+	for (uint32_t t = 700U; t <= 1100U; t += 100U) {
+		b.stas[0].tx_bytes += 12000000ULL;
+		b.stas[1].tx_bytes += 8000000ULL;
+		p0_maint_step(&b, t, 45U, 0U);
+	}
+	assert(!b.severe_press && b.high_press);
+	assert(b.stas[0].plcr_kbps == 0U && b.stas[1].plcr_kbps == 0U);
+
+	printf("[PASS] G100 P0 per-band/2-HIF tok_pressure + THR=8 + 11-scenario AQL/PLCR regression\n");
+}
+
 int main(void)
 {
 	test_v1_1_multibssid_and_warmup();
@@ -857,6 +1525,7 @@ int main(void)
 	test_v1_round2_edge_cases();
 	test_zx133_woe_tx_and_cut_through();
 	test_v2_connac2_tokens_and_wire_abi();
+	test_g100_p0_tok_pressure_and_5_topologies();
 	printf("ALL_V1_V2_HOST_REGRESSION_TESTS_PASS\n");
 	return 0;
 }

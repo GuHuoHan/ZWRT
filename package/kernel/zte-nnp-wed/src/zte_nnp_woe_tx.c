@@ -218,6 +218,30 @@ static void zte_woe_132_sync_dispatched_locked(struct zte_nnp_woe_band_ctx *bc)
 	bc->zx132_tok_dispatched = hw_rd;
 }
 
+u32 zte_nnp_woe_band_live_inflight(struct zte_nnp_woe_band_ctx *bc)
+{
+	struct zte_nnp_woe_dev *w;
+	unsigned long flags;
+	u32 inf;
+
+	if (!bc)
+		return 0U;
+	w = bc->parent;
+	if (!w || !w->is_zx279132)
+		return READ_ONCE(bc->tok_inflight);
+	if (READ_ONCE(w->ser_in_progress) || !w->regs ||
+	    !READ_ONCE(bc->started))
+		return READ_ONCE(bc->tok_inflight);
+
+	spin_lock_irqsave(&bc->tx_lock, flags);
+	if (bc->tx_seeded && READ_ONCE(bc->started) &&
+	    !READ_ONCE(w->ser_in_progress))
+		zte_woe_132_sync_dispatched_locked(bc);
+	inf = bc->tok_inflight;
+	spin_unlock_irqrestore(&bc->tx_lock, flags);
+	return inf;
+}
+
 /* Caller holds `bc->tx_lock` */
 static void zte_woe_132_stage_pair_locked(struct zte_nnp_woe_band_ctx *bc,
 					  u16 token_id, u32 slot_pa,

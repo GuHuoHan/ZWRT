@@ -1275,11 +1275,27 @@ static int zte_nnp_woe_probe(struct platform_device *pdev)
 		ret = devm_request_irq(dev, (unsigned int)w->tx_irqs[0],
 				       zte_nnp_woe_tx_irq_handler, 0,
 				       "zte-nnp-woe-tkpla", w);
-		if (ret == 0)
+		if (ret == 0) {
 			w->tx_irq_requested = true;
+			w->tx_irq_ok[0] = true;
+			if (num_online_cpus() > 1) {
+				unsigned int tk_cpu =
+					(num_online_cpus() >= 4) ? 2U : 1U;
+
+				irq_set_affinity_hint(
+					(unsigned int)w->tx_irqs[0],
+					cpumask_of(tk_cpu));
+			}
+		}
 	} else if (w->is_zx279132) {
 		for (b = 0U; b < w->max_bands && b < 2U; ++b) {
 			u32 cbase = b * ZX132_WOE_CORE_STRIDE;
+			unsigned int woe_cpu = 1U;
+
+			if (num_online_cpus() >= 4)
+				woe_cpu = b ? 2U : 1U;
+			else if (num_online_cpus() > 2)
+				woe_cpu = 2U;
 
 			writel(0U, w->regs + cbase + ZX132_WOE_TX_INT_CFG);
 			writel(0U, w->regs + cbase + ZX132_WOE_TX_INT_STATUS);
@@ -1296,10 +1312,11 @@ static int zte_nnp_woe_probe(struct platform_device *pdev)
 					&w->bands[b]);
 				if (ret == 0) {
 					w->tx_irq_requested = true;
+					w->tx_irq_ok[b] = true;
 					if (num_online_cpus() > 1)
 						irq_set_affinity_hint(
 							(unsigned int)w->tx_irqs[b],
-							cpumask_of(1));
+							cpumask_of(woe_cpu));
 				}
 			}
 			if (w->rx_irqs[b] > 0) {
@@ -1312,19 +1329,12 @@ static int zte_nnp_woe_probe(struct platform_device *pdev)
 					dev_warn(dev,
 						 "zx132 band%u rx irq %d failed: %d\n",
 						 b, w->rx_irqs[b], ret);
-				} else if (num_online_cpus() > 1) {
-					unsigned int rx_cpu;
-
-					if (num_online_cpus() > 3)
-						rx_cpu = b ? 3U : 1U;
-					else if (num_online_cpus() > 2)
-						rx_cpu = 2U;
-					else
-						rx_cpu = 1U;
-
-					irq_set_affinity_hint(
-						(unsigned int)w->rx_irqs[b],
-						cpumask_of(rx_cpu));
+				} else {
+					w->rx_irq_ok[b] = true;
+					if (num_online_cpus() > 1)
+						irq_set_affinity_hint(
+							(unsigned int)w->rx_irqs[b],
+							cpumask_of(woe_cpu));
 				}
 			}
 		}
@@ -1384,7 +1394,18 @@ void zte_nnp_woe_ser_reset_exec(struct zte_nnp_woe_dev *w,
 		if (!bc->attached || (!reset_all && bc->wed != wed))
 			continue;
 		zte_nnp_woe_hw_band_set_enable(bc, false);
-		bc->started = false;
+		WRITE_ONCE(bc->started, false);
+		/*
+		 * Quiesce any concurrent `zte_nnp_woe_band_live_inflight()`
+		 * holder of `bc->tx_lock` before pulsing hardware pointer
+		 * reset registers (`ZX132_WOE_TX_RESET_PTRS`).
+		 */
+		if (w->is_zx279132) {
+			unsigned long tx_flags;
+
+			spin_lock_irqsave(&bc->tx_lock, tx_flags);
+			spin_unlock_irqrestore(&bc->tx_lock, tx_flags);
+		}
 	}
 
 	/* Drain remaining TKPLA pairs before pulsing hardware SER registers */
@@ -1507,11 +1528,11 @@ static void zte_nnp_woe_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&w->ser_quar_gc_work);
 	cancel_work_sync(&w->ba_downgrade_work);
 	for (b = 0U; b < w->max_bands; ++b) {
-		if (w->is_zx279132) {
-			if (w->tx_irqs[b] > 0)
+		if (w->is_zx279132 && b < 2U) {
+			if (w->tx_irq_ok[b] && w->tx_irqs[b] > 0)
 				irq_set_affinity_hint((unsigned int)w->tx_irqs[b],
 						      NULL);
-			if (w->rx_irqs[b] > 0)
+			if (w->rx_irq_ok[b] && w->rx_irqs[b] > 0)
 				irq_set_affinity_hint((unsigned int)w->rx_irqs[b],
 						      NULL);
 		}
@@ -1519,17 +1540,19 @@ static void zte_nnp_woe_remove(struct platform_device *pdev)
 		cancel_delayed_work_sync(&w->bands[b].rx_irq_heal_work);
 		WRITE_ONCE(w->bands[b].started, false);
 		zte_nnp_woe_hw_band_set_enable(&w->bands[b], false);
-		if (w->is_zx279132) {
-			if (w->tx_irqs[b] > 0)
+		if (w->is_zx279132 && b < 2U) {
+			if (w->tx_irq_ok[b] && w->tx_irqs[b] > 0)
 				synchronize_irq((unsigned int)w->tx_irqs[b]);
-			if (w->rx_irqs[b] > 0)
+			if (w->rx_irq_ok[b] && w->rx_irqs[b] > 0)
 				synchronize_irq((unsigned int)w->rx_irqs[b]);
 		}
 		zte_nnp_woe_tx_band_quiesce(&w->bands[b]);
 		zte_nnp_woe_rx_band_quiesce(&w->bands[b]);
 	}
-	if (!w->is_zx279132 && w->tx_irqs[0] > 0)
+	if (!w->is_zx279132 && w->tx_irq_ok[0] && w->tx_irqs[0] > 0) {
+		irq_set_affinity_hint((unsigned int)w->tx_irqs[0], NULL);
 		synchronize_irq((unsigned int)w->tx_irqs[0]);
+	}
 	zte_nnp_woe_rx_napi_exit(w);
 	if (w->active_prof != ZTE_WOE_PROF_NONE) {
 		WRITE_ONCE(w->ext_rx_spa_active, false);

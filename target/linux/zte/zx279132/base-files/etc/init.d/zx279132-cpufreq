@@ -73,8 +73,13 @@ apply_zx279132_tuning() {
 	ncpu="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)"
 	if [ "$ncpu" -ge 4 ] 2>/dev/null && [ -d /sys/devices/system/cpu/cpu3 ]; then
 		set_irq_affinity_by_pat '15008000\.usb|15010000\.usb3|xhci-hcd' 2
-		set_irq_affinity_by_pat '(^|[[:space:]])mt7915e$|zx-woe0' 4
-		set_irq_affinity_by_pat 'mt7915e[-_]hif|zx-woe1' 8
+		if [ -r /usr/share/zx279133/wifi-affinity.sh ]; then
+			. /usr/share/zx279133/wifi-affinity.sh
+			zte_wifi_tune_irqs
+		else
+			set_irq_affinity_by_pat '(^|[[:space:]])mt7915e$|zx-woe0' 4
+			set_irq_affinity_by_pat 'mt7915e[-_]hif|zx-woe1' 8
+		fi
 	fi
 }
 
