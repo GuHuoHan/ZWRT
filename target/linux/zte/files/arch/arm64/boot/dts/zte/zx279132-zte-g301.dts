@@ -45,6 +45,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include "zx279132-xgpon-onu.dtsi"
+#include "zx279132-fttr-olt.dtsi"
 
 / {
 	model = "ZTE ZXHN G301";
@@ -386,4 +387,14 @@
 	port@1 { label = "lan2"; };
 	port@2 { label = "lan3"; };
 	port@3 { label = "lan4"; };
+};
+
+/*
+ * FTTR diagnostic build only (Issue #739): enable the shared ZX279132
+ * FPGA OLT overlay so the hardware can be probed on real G301 units.
+ * OEM G301 initializes PROG_B (gpio3.15) only; do not drive FPGA_RST_N
+ * (gpio4.2) until its wiring is confirmed on this board.
+ */
+&fpga_olt {
+	/delete-property/ reset-gpios;
 };
