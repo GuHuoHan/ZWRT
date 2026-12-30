@@ -226,6 +226,15 @@ struct zte_nnp_woe_band_ctx {
 	u32 rx_ddone_max_us;
 };
 
+#define ZTE_NNP_WOE_BA_BAR_SLOTS	64U
+
+struct zte_nnp_ba_bar_entry {
+	u16 wcid;
+	u16 ssn;
+	u8  tid;
+	u8  valid;
+};
+
 struct zte_nnp_woe_dev {
 	struct device *dev;
 	bool is_zx279132;
@@ -269,6 +278,14 @@ struct zte_nnp_woe_dev {
 	spinlock_t ba_downgrade_lock;
 	u8   ba_downgrade_mask[NNP_WIFI_MAX_WCID];
 	struct work_struct ba_downgrade_work;
+	spinlock_t ba_bar_lock;
+	bool ba_bar_closing;
+	struct zte_nnp_ba_bar_entry ba_bar_q[ZTE_NNP_WOE_BA_BAR_SLOTS];
+	struct work_struct ba_bar_work;
+	u64  rx_ba_bar_queued;
+	u64  rx_ba_bar_done;
+	u64  rx_ba_bar_coalesced;
+	u64  rx_ba_bar_overflow;
 	struct notifier_block netdev_nb;
 	bool netdev_nb_registered;
 	struct work_struct bridge_resync_work;
@@ -336,6 +353,8 @@ void zte_nnp_woe_hw_band_set_enable(struct zte_nnp_woe_band_ctx *b, bool en);
 int  zte_nnp_woe132_rx_mcode_register(struct zte_nnp_woe_dev *w);
 void zte_nnp_woe132_rx_mcode_unregister(struct zte_nnp_woe_dev *w);
 void zte_nnp_wed_ba_downgrade_work_fn(struct work_struct *work);
+void zte_nnp_wed_ba_bar_work_fn(struct work_struct *work);
+void zte_nnp_wed_ba_bar_quiesce(struct zte_nnp_woe_dev *w);
 void zte_nnp_wed_bridge_resync_work_fn(struct work_struct *work);
 int  zte_nnp_wed_netdev_event(struct notifier_block *nb,
 			      unsigned long event, void *ptr);

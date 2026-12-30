@@ -964,6 +964,13 @@ int zte_nnp_woe_claim(enum zte_nnp_woe_profile prof, const char *owner_tag,
 			mutex_unlock(&w->lease_lock);
 			return -EPROBE_DEFER;
 		}
+		{
+			unsigned long bar_flags;
+
+			spin_lock_irqsave(&w->ba_bar_lock, bar_flags);
+			w->ba_bar_closing = false;
+			spin_unlock_irqrestore(&w->ba_bar_lock, bar_flags);
+		}
 		zte_nnp_woe_hw_program_desc_mode(w, desc_mode);
 
 		num_bands = (prof == ZTE_WOE_PROF_MTK_CONNAC3_3B) ?
@@ -1074,6 +1081,7 @@ void zte_nnp_woe_release(enum zte_nnp_woe_profile prof, const char *owner_tag)
 	if (w->active_prof == prof && w->active_wed_cnt == 0U) {
 		WRITE_ONCE(w->ext_rx_spa_active, false);
 		cancel_delayed_work_sync(&w->rx_recycle_work);
+		zte_nnp_wed_ba_bar_quiesce(w);
 		cancel_work_sync(&w->ba_downgrade_work);
 		(void)nnp_wifi_hw_reorder_flush_all();
 		(void)nnp_wifi_hw_datapath_config(NULL, false);
@@ -1342,6 +1350,8 @@ static int zte_nnp_woe_probe(struct platform_device *pdev)
 
 	spin_lock_init(&w->ba_downgrade_lock);
 	INIT_WORK(&w->ba_downgrade_work, zte_nnp_wed_ba_downgrade_work_fn);
+	spin_lock_init(&w->ba_bar_lock);
+	INIT_WORK(&w->ba_bar_work, zte_nnp_wed_ba_bar_work_fn);
 	INIT_WORK(&w->bridge_resync_work, zte_nnp_wed_bridge_resync_work_fn);
 	atomic_set(&w->bridge_resync_learn, 0);
 	(void)nnp_wifi_register_rx_punt_cb(zte_nnp_wed_rx_punt_dispatch, w);
@@ -1526,6 +1536,7 @@ static void zte_nnp_woe_remove(struct platform_device *pdev)
 	zte_nnp_woe_rx_napi_disable(w);
 	cancel_delayed_work_sync(&w->rx_recycle_work);
 	cancel_delayed_work_sync(&w->ser_quar_gc_work);
+	zte_nnp_wed_ba_bar_quiesce(w);
 	cancel_work_sync(&w->ba_downgrade_work);
 	for (b = 0U; b < w->max_bands; ++b) {
 		if (w->is_zx279132 && b < 2U) {

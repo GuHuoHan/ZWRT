@@ -277,6 +277,7 @@ int nnp_idm_q0_xmit_omci(struct nnp_priv *priv, const u8 *wire_in,
 	u16 prod, slot_idx, dma_wire_len = 0U;
 	u8 *slot_buf;
 	dma_addr_t slot_dma;
+	unsigned long flags;
 	int err;
 
 	if (!priv || !priv->hw_ready || !priv->q0_tx_buf || !wire_in)
@@ -284,10 +285,10 @@ int nnp_idm_q0_xmit_omci(struct nnp_priv *priv, const u8 *wire_in,
 	vpriv = nnp_from_base(priv);
 	idm = priv->nppt_base + NNP_IDM_BASE;
 
-	spin_lock_bh(&priv->q0_tx_lock);
+	spin_lock_irqsave(&priv->q0_tx_lock, flags);
 	nnp_q0_reclaim_locked(priv);
 	if (priv->q0_tx_pending >= NNP_IDM_Q0_SLOTS) {
-		spin_unlock_bh(&priv->q0_tx_lock);
+		spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 		return -ENOSPC;
 	}
 	prod = priv->q0_tx_prod;
@@ -301,7 +302,7 @@ int nnp_idm_q0_xmit_omci(struct nnp_priv *priv, const u8 *wire_in,
 				       wire_in_len, omcc_gem_id, add_ppu_hdr,
 				       &dma_wire_len, &addr0_le, body_le);
 	if (err) {
-		spin_unlock_bh(&priv->q0_tx_lock);
+		spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 		return err;
 	}
 
@@ -319,7 +320,7 @@ int nnp_idm_q0_xmit_omci(struct nnp_priv *priv, const u8 *wire_in,
 		vpriv->v2_drv->pon.omci_tx_cnt++;
 	dma_wmb();
 	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_OMCI_TX_QUEUE));
-	spin_unlock_bh(&priv->q0_tx_lock);
+	spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 	return 0;
 }
 
@@ -333,16 +334,17 @@ int nnp_idm_q0_xmit_epon_oam(struct nnp_priv *priv, const u8 *oam_frame,
 	u16 prod, slot_idx, dma_wire_len = 0U;
 	u8 *slot_buf;
 	dma_addr_t slot_dma;
+	unsigned long flags;
 	int err;
 
 	if (!priv || !priv->hw_ready || !priv->q0_tx_buf || !oam_frame)
 		return -ENODEV;
 	idm = priv->nppt_base + NNP_IDM_BASE;
 
-	spin_lock_bh(&priv->q0_tx_lock);
+	spin_lock_irqsave(&priv->q0_tx_lock, flags);
 	nnp_q0_reclaim_locked(priv);
 	if (priv->q0_tx_pending >= NNP_IDM_Q0_SLOTS) {
-		spin_unlock_bh(&priv->q0_tx_lock);
+		spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 		return -ENOSPC;
 	}
 	prod = priv->q0_tx_prod;
@@ -356,7 +358,7 @@ int nnp_idm_q0_xmit_epon_oam(struct nnp_priv *priv, const u8 *oam_frame,
 					   frame_len, llid_idx, &dma_wire_len,
 					   &addr0_le, body_le);
 	if (err) {
-		spin_unlock_bh(&priv->q0_tx_lock);
+		spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 		return err;
 	}
 
@@ -372,7 +374,7 @@ int nnp_idm_q0_xmit_epon_oam(struct nnp_priv *priv, const u8 *oam_frame,
 	priv->tx_q0_oam_frames++;
 	dma_wmb();
 	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_OMCI_TX_QUEUE));
-	spin_unlock_bh(&priv->q0_tx_lock);
+	spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
 	return 0;
 }
 
@@ -979,9 +981,11 @@ repost_rx_buf:
 			spin_unlock_bh(&priv->tx_lock);
 		}
 		if (READ_ONCE(priv->q0_tx_pending)) {
-			spin_lock_bh(&priv->q0_tx_lock);
+			unsigned long q0_flags;
+
+			spin_lock_irqsave(&priv->q0_tx_lock, q0_flags);
 			nnp_q0_reclaim_locked(priv);
-			spin_unlock_bh(&priv->q0_tx_lock);
+			spin_unlock_irqrestore(&priv->q0_tx_lock, q0_flags);
 		}
 	}
 
