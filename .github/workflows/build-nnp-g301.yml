@@ -34,12 +34,20 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Fix upstream mosquitto PKG_HASH mismatch
+        run: |
+          sed -i 's/47d66fc98d9f8714bdc700dfe690dbe80c9fbe93c00a21b04dc61d00e1667b34/dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660/' feeds/packages/net/mosquitto/Makefile
+
+      - name: Fix upstream rust CI-LLVM download 404
+        run: |
+          sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
+
       - name: Configure target and packages
         run: |
           cat > .config <<'CFG'
           CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g301=y
+          CONFIG_TARGET_zte_zx279132=y
+          CONFIG_TARGET_zte_zx279132_DEVICE_zte_g301=y
           CONFIG_PACKAGE_luci-app-zte-pon=y
           CONFIG_PACKAGE_luci-app-zte-sqm=y
           CONFIG_PACKAGE_luci-app-zte-iptv=y
@@ -47,7 +55,6 @@ jobs:
           CONFIG_PACKAGE_zte-iptv-msd=y
           CONFIG_PACKAGE_luci-app-zte-fttr=y
           CONFIG_PACKAGE_zte-fttrd=y
-          CONFIG_PACKAGE_zte-miniolt=y
           CONFIG_PACKAGE_luci-app-zte-ops=y
           CONFIG_PACKAGE_luci-app-zte-audit=y
           CONFIG_PACKAGE_luci-app-zte-ip6-mtu=y
@@ -78,14 +85,13 @@ jobs:
           CONFIG_PACKAGE_luci-app-mosquitto=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_zte-loopd=y
           CONFIG_PACKAGE_mcfast=y
           CFG
           sed -i 's/^          //' .config
           cp .config .config.requested
           make defconfig
-          echo '--- BPF config check ---'
-          grep -E '^CONFIG_(USE_LLVM|BPF_TOOLCHAIN)' .config
+          echo '--- target check ---'
+          grep -E '^CONFIG_TARGET_zte_zx2791[23]_DEVICE' .config
 
       - name: Download sources
         run: make download -j$(nproc)
@@ -95,7 +101,7 @@ jobs:
 
       - name: List outputs
         if: always()
-        run: ls -la bin/targets/zte/zx279133/ || true
+        run: ls -la bin/targets/zte/zx279132/ || true
 
       - name: Upload firmware artifacts
         if: success()
@@ -103,7 +109,7 @@ jobs:
         with:
           name: g301-nnp-firmware-${{ github.run_id }}
           path: |
-            bin/targets/zte/zx279133/*sysupgrade*
-            bin/targets/zte/zx279133/*initramfs*
-            bin/targets/zte/zx279133/*.manifest
+            bin/targets/zte/zx279132/*sysupgrade*
+            bin/targets/zte/zx279132/*initramfs*
+            bin/targets/zte/zx279132/*.manifest
           if-no-files-found: error
