@@ -71,30 +71,32 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +obj-$(CONFIG_SPI_ZX279133_SSP)		+= spi-zx279133-ssp.o
 --- /dev/null
 +++ b/drivers/spi/spi-zx279133-ssp.c
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,206 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
 +#include <linux/clk.h>
 +#include <linux/iopoll.h>
 +#include <linux/module.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/property.h>
 +#include <linux/reset.h>
 +#include <linux/spi/spi.h>
 +
-+#define SSP_CONTROL	0x04
-+#define SSP_CONFIG	0x08
-+#define SSP_DATA	0x0c
-+#define SSP_FIFO_CONTROL 0x10
-+#define SSP_STATUS	0x14
-+#define SSP_START	BIT(1)
-+#define SSP_DONE	BIT(4)
-+#define SSP_BUSY	BIT(4)
-+#define SSP_RX_COUNT	GENMASK(9, 5)
-+#define SSP_TX_SPACE	GENMASK(14, 10)
-+#define SSP_FIFO_DEPTH	16
-+#define SSP_TIMEOUT_US	100000
++#define SSP_CONTROL		0x04
++#define SSP_CONFIG		0x08
++#define SSP_DATA		0x0c
++#define SSP_FIFO_CONTROL	0x10
++#define SSP_STATUS		0x14
++#define SSP_START		BIT(1)
++#define SSP_DONE		BIT(4)
++#define SSP_BUSY		BIT(4)
++#define SSP_RX_COUNT		GENMASK(9, 5)
++#define SSP_TX_SPACE		GENMASK(14, 10)
++#define SSP_FIFO_DEPTH		16
++#define SSP_TX_STREAM_MAX	4096
++#define SSP_TIMEOUT_US		100000
 +
 +struct zx_ssp {
 +	void __iomem *base;
@@ -102,6 +104,11 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +	struct reset_control *reset;
 +	u32 frame_format;
 +};
++
++static bool zx_ssp_is_tx_stream(const struct spi_device *spi)
++{
++	return spi && of_property_read_bool(spi->dev.of_node, "zte,tx-stream");
++}
 +
 +/* Hardware releases CS at the end of each FIFO transaction. */
 +static int zx_ssp_prepare_message(struct spi_controller *ctlr,
@@ -114,6 +121,8 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +
 +static size_t zx_ssp_max_transfer_size(struct spi_device *spi)
 +{
++	if (zx_ssp_is_tx_stream(spi))
++		return SSP_TX_STREAM_MAX;
 +	return SSP_FIFO_DEPTH;
 +}
 +
@@ -124,12 +133,15 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +	const u8 *tx = xfer->tx_buf;
 +	u8 *rx = xfer->rx_buf;
 +	u32 status, config = ((8 - 1) << 4) | ssp->frame_format;
++	bool tx_stream = !rx && zx_ssp_is_tx_stream(spi);
++	size_t max_len = tx_stream ? SSP_TX_STREAM_MAX : SSP_FIFO_DEPTH;
++	size_t offset = 0;
 +	unsigned int i;
 +	int ret;
 +
 +	if (!xfer->len)
 +		return 0;
-+	if (xfer->len > SSP_FIFO_DEPTH || xfer->bits_per_word != 8)
++	if (xfer->len > max_len || xfer->bits_per_word != 8)
 +		return -EINVAL;
 +
 +	ret = clk_set_rate(ssp->wclk, xfer->speed_hz * 2);
@@ -150,35 +162,53 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +	writel(config, ssp->base + SSP_CONFIG);
 +	writel(0x770, ssp->base + SSP_FIFO_CONTROL);
 +
-+	/* Drain stale receive data before starting a new CS transaction. */
++	/* Drain stale receive data before starting a new transaction. */
 +	status = readl(ssp->base + SSP_STATUS);
 +	for (i = 0; i < FIELD_GET(SSP_RX_COUNT, status); i++)
 +		readb(ssp->base + SSP_DATA);
-+	if (FIELD_GET(SSP_TX_SPACE, status) < xfer->len) {
-+		ret = -EIO;
-+		goto stop;
-+	}
-+	for (i = 0; i < xfer->len; i++)
-+		writeb(tx ? tx[i] : 0, ssp->base + SSP_DATA);
-+	writel(SSP_START, ssp->base + SSP_CONTROL);
 +
-+	ret = readl_poll_timeout(ssp->base + SSP_CONTROL, status,
-+				 status & SSP_DONE, 1, SSP_TIMEOUT_US);
-+	if (ret)
-+		goto stop;
-+	ret = readl_poll_timeout(ssp->base + SSP_STATUS, status,
-+				 !(status & SSP_BUSY), 1, SSP_TIMEOUT_US);
-+	if (ret)
-+		goto stop;
-+	if (FIELD_GET(SSP_RX_COUNT, status) != xfer->len) {
-+		ret = -EIO;
-+		goto stop;
-+	}
-+	for (i = 0; i < xfer->len; i++) {
-+		u8 value = readb(ssp->base + SSP_DATA);
++	while (offset < xfer->len) {
++		unsigned int chunk = min_t(size_t, xfer->len - offset,
++					   SSP_FIFO_DEPTH);
 +
-+		if (rx)
-+			rx[i] = value;
++		if (offset > 0) {
++			writel(0, ssp->base + SSP_CONTROL);
++			ret = readl_poll_timeout(ssp->base + SSP_CONTROL,
++						 status, !(status & SSP_DONE),
++						 1, SSP_TIMEOUT_US);
++			if (ret)
++				goto stop;
++		}
++
++		status = readl(ssp->base + SSP_STATUS);
++		if (FIELD_GET(SSP_TX_SPACE, status) < chunk) {
++			ret = -EIO;
++			goto stop;
++		}
++		for (i = 0; i < chunk; i++)
++			writeb(tx ? tx[offset + i] : 0, ssp->base + SSP_DATA);
++		writel(SSP_START, ssp->base + SSP_CONTROL);
++
++		ret = readl_poll_timeout(ssp->base + SSP_CONTROL, status,
++					 status & SSP_DONE, 1, SSP_TIMEOUT_US);
++		if (ret)
++			goto stop;
++		ret = readl_poll_timeout(ssp->base + SSP_STATUS, status,
++					 !(status & SSP_BUSY), 1,
++					 SSP_TIMEOUT_US);
++		if (ret)
++			goto stop;
++		if (FIELD_GET(SSP_RX_COUNT, status) != chunk) {
++			ret = -EIO;
++			goto stop;
++		}
++		for (i = 0; i < chunk; i++) {
++			u8 value = readb(ssp->base + SSP_DATA);
++
++			if (rx)
++				rx[offset + i] = value;
++		}
++		offset += chunk;
 +	}
 +stop:
 +	writel(0, ssp->base + SSP_CONTROL);
@@ -223,7 +253,7 @@ Subject: [PATCH] spi: add ZTE ZX279133 SSP PIO controller
 +	ctlr->mode_bits = SPI_CPOL | SPI_CPHA;
 +	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
 +	ctlr->min_speed_hz = 200000;
-+	ctlr->max_speed_hz = 12500000;
++	ctlr->max_speed_hz = 25000000;
 +	ctlr->prepare_message = zx_ssp_prepare_message;
 +	ctlr->max_transfer_size = zx_ssp_max_transfer_size;
 +	ctlr->max_message_size = zx_ssp_max_transfer_size;

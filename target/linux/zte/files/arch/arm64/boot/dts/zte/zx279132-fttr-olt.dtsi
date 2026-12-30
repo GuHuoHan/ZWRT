@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Shared Downstream FTTR SRAM FPGA + UX3326 + Dual-XMAC Overlay for ZX279132
+ * (ZTE ZXHN G7615 V1, G7615A, CMDC/ZTE HX5-FM1Pro, ZTE ZXHN G100)
+ *
+ * Architecture:
+ *  - Control & Bitstream Plane (ZERO ZX279201 coupling):
+ *      * SSP1 (spi@14f06000): Slave Serial bitstream loader (DIN=p1-7, CCLK=p1-9;
+ *        p1-8 green:net LED untouched) at 25 MHz TX-stream mode.
+ *      * SSP0 (spi@14f05000): OEM 15-bit FPP 7B-read / 7B-write register bus on
+ *        CS0 (p1-0, p1-2, p1-3, p1-4; p1-1 released) + PROG_B (gpio3.15,
+ *        global GPIO 63) + FPGA_RST_N (gpio4.2, global GPIO 66).
+ *      * I2C1 (i2c@14f04000): Downstream UX3326 BoB transceiver @ 0x60 on
+ *        p0-9/p0-10 (OEM PINMUX[0]=0x1e00c8e7 bits [22:19]=0; zero child node
+ *        at 0x60 so zte-fttrd user-space I2C_RDWR never hits -EBUSY).
+ *  - Data Plane (0-bit modification to sealed zx279132/nnp.bin):
+ *      * Primary XMAC1 (hw_port=6, XPCS1 @ 0x1b000000, <&uni_serdes 1>) stays
+ *        100% dedicated to the external 2.5G RJ45 / 10G SFP+ Combo port.
+ *      * Auxiliary XMAC0 (hw_port=5, XPCS0 @ 0x1a000000, <&uni_serdes 0>) runs
+ *        independent 2500base-x to the FPGA ETH_WRAP (Mod 0 0x0102..0x0106,
+ *        Mod 3 0x0807=0x3), demuxing 0x0701 -> mini-olt (OMCI) and
+ *        0x0702 -> fttr0 (SDT 13 / UNI 56 NPU fastpath).
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	aliases {
+		i2c1 = &i2c1;
+	};
+};
+
+&pinctrl {
+	zte,i2c1-on-p0-9-10;
+};
+
+&ssp0_pins {
+	/* Release unused CS1 pad p1-1 (gpio1.0); FPGA uses hardware CS0 p1-0. */
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	status = "okay";
+};
+
+&ssp1 {
+	status = "okay";
+
+	fpga_loader: fpga-loader@0 {
+		compatible = "zte,zx279132-fpga-loader";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		zte,tx-stream;
+	};
+};
+
+&ssp0 {
+	status = "okay";
+
+	fpga_olt: fpga-olt@0 {
+		compatible = "zte,zx279132-fpga-olt";
+		reg = <0>;
+		spi-max-frequency = <12500000>;
+		zte,loader-spi = <&fpga_loader>;
+		zte,fttr-i2c = <&i2c1>;
+		zte,fttr-bob = "ux3326";
+		prog-b-gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&xpcs0 {
+	status = "okay";
+};
+
+&nppt {
+	phys = <&uni_serdes 1>, <&uni_serdes 0>;
+	phy-names = "serdes", "companion-serdes";
+	zte,companion-pcs-handle = <&xpcs0>;
+	zte,companion-xmac = <0>;
+	zte,companion-hw-port = <5>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
+};

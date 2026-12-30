@@ -26,6 +26,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include "zx279132-xgpon-onu.dtsi"
+#include "zx279132-fttr-olt.dtsi"
 
 / {
 	model = "CMDC HX5-FM1Pro";

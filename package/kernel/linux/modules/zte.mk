@@ -6,23 +6,53 @@
 #   After `make target/linux/compile` and `make package/kernel/linux/{clean,compile}`,
 #   ALWAYS run `make package/install` BEFORE `make target/linux/install` (never in parallel).
 
+define KernelPackage/spi-zx279133-ssp
+  SUBMENU:=$(SPI_MENU)
+  TITLE:=ZTE ZX279133/ZX279132 SSP SPI controller
+  DEPENDS:=@TARGET_zte
+  KCONFIG:=CONFIG_SPI=y CONFIG_SPI_MASTER=y CONFIG_SPI_ZX279133_SSP=m
+  FILES:=$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko
+  AUTOLOAD:=$(call AutoLoad,28,spi-zx279133-ssp,1)
+endef
+
+define KernelPackage/spi-zx279133-ssp/description
+ ZTE ZX279133/ZX279132 SSP PIO and TX-stream SPI controller driver.
+endef
+
+$(eval $(call KernelPackage,spi-zx279133-ssp))
+
 define KernelPackage/zte-zx279201
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279201 companion switch management interface
-  DEPENDS:=@TARGET_zte @GPIO_SUPPORT
-  KCONFIG:=CONFIG_SPI_ZX279133_SSP=m CONFIG_MFD_ZX279201=m
-  FILES:= \
-	$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko \
-	$(LINUX_DIR)/drivers/mfd/zx279201.ko
-  AUTOLOAD:=$(call AutoLoad,29,spi-zx279133-ssp zx279201,1)
+  DEPENDS:=@TARGET_zte_zx279133 @GPIO_SUPPORT +kmod-spi-zx279133-ssp
+  KCONFIG:=CONFIG_MFD_ZX279201=m
+  FILES:=$(LINUX_DIR)/drivers/mfd/zx279201.ko
+  AUTOLOAD:=$(call AutoLoad,29,zx279201,1)
 endef
 
 define KernelPackage/zte-zx279201/description
- ZTE ZX279133 SSP PIO controller and SPI management driver for the
- ZX279201 2.5G Ethernet companion switch.
+ ZTE ZX279133 SPI management driver for the ZX279201 2.5G Ethernet
+ companion switch.
 endef
 
 $(eval $(call KernelPackage,zte-zx279201))
+
+define KernelPackage/zte-zx279132-fpga
+  SUBMENU:=Network Devices
+  TITLE:=ZTE ZX279132 FTTR SRAM FPGA OLT loader and FPP15 interface
+  DEPENDS:=@TARGET_zte_zx279132 @GPIO_SUPPORT +kmod-spi-zx279133-ssp
+  KCONFIG:=CONFIG_ZTE_ZX279132_FPGA_OLT=m
+  FILES:=$(LINUX_DIR)/drivers/soc/zte/zx279132-fpga-olt.ko
+  AUTOLOAD:=$(call AutoLoad,29,zx279132-fpga-olt,1)
+endef
+
+define KernelPackage/zte-zx279132-fpga/description
+ ZTE ZX279132 SSP1 Slave Serial multi-vendor SRAM FPGA bitstream loader
+ (Xilinx 7-Series and Pango PG2L100H) and SSP0 OEM 15-bit FPP SPI OLT
+ management interface (/dev/peripheral) with laser lease failsafe.
+endef
+
+$(eval $(call KernelPackage,zte-zx279132-fpga))
 
 define KernelPackage/leds-zx279133-sr
   SUBMENU:=$(LEDS_MENU)

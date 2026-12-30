@@ -61,6 +61,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include "zx279132-xgpon-onu.dtsi"
+#include "zx279132-fttr-olt.dtsi"
 
 / {
 	model = "ZTE ZXHN G100";
@@ -360,8 +361,9 @@
 };
 
 /*
- * SFP-first configuration on XMAC1 / XPCS1 / Uni-SerDes Lane 1:
- * HD3SS3212 SEL=HIGH routes Lane 1 straight to the SFP cage (sfp_port).
+ * Combo 10G SFP+ / 2.5G RJ45 configuration on XMAC1 / XPCS1 / Uni-SerDes Lane 1:
+ * TI HD3SS3212 (OEn=gpio1.13 active-low, SEL=gpio1.14) multiplexes Lane 1
+ * between the 10G SFP+ cage (SEL=HIGH, default) and 2.5G RTL8221B (SEL=LOW).
  */
 &nppt {
 	label = "eth0";
@@ -369,6 +371,10 @@
 	managed = "in-band-status";
 	sfp = <&sfp_port>;
 	zte,sfp-optional;
+	zte,combo-phy-handle = <&rtl8221b>;
+	zte,combo-oe-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+	zte,combo-sel-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
+	zte,combo-default-media = "sfp";
 };
 
 /*
@@ -414,26 +420,6 @@
 		output-high;
 		line-name = "wifi-perst-enable";
 	};
-
-	/* BI_SWITCH_EN (GPIO 29 = gpio1.13): active-low HD3SS3212 OE enabled. */
-	bi-switch-en-hog {
-		gpio-hog;
-		gpios = <13 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "bi-switch-en";
-	};
-
-	/*
-	 * BI_SWITCH_SEL (GPIO 30 = gpio1.14): TI HD3SS3212 2:1 SerDes mux on
-	 * Uni-SerDes Lane 1 (LOW = RTL8221B, HIGH = SFP cage; verified live
-	 * with 10G peer switch link-up/down).
-	 */
-	bi-switch-sel-hog {
-		gpio-hog;
-		gpios = <14 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "bi-switch-sel";
-	};
 };
 
 &gpio2 {
@@ -470,17 +456,6 @@
 		output-high;
 		line-name = "pon-vcct-ctrl-sfp";
 	};
-
-	/*
-	 * FPGA_CFG_PROG_B (GPIO 63 = gpio3.15): active-low SRAM FPGA program
-	 * clear held low while downstream FTTR FPGA is unused.
-	 */
-	fpga-prog-b-hog {
-		gpio-hog;
-		gpios = <15 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "fpga-cfg-prog-b";
-	};
 };
 
 &gpio4 {
@@ -494,17 +469,6 @@
 		gpios = <1 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "slic-reset";
-	};
-
-	/*
-	 * FPGA_RST_N (GPIO 66 = gpio4.2): active-low reset for the downstream
-	 * FTTR SRAM FPGA held low while unused.
-	 */
-	fpga-reset-hog {
-		gpio-hog;
-		gpios = <2 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "fpga-reset";
 	};
 
 	/* WIFI_3DOT3V (GPIO 69 = gpio4.5): enable MT7916 3.3V rail. */

@@ -302,8 +302,9 @@
 			};
 
 			/*
-			 * p0-9/p0-10 are dedicated to CPU Buck PWM feedback and
-			 * locked to -EPERM in pinctrl-zx279133.c.
+			 * p0-9/p0-10 stay locked to -EPERM in pinctrl-zx279133.c
+			 * unless a fixed-Vcore FTTR master board explicitly sets
+			 * zte,i2c1-on-p0-9-10 for UX3326 I2C1.
 			 */
 			pwm_pins: pwm-pins {
 				function = "pwm";
@@ -313,6 +314,11 @@
 			i2c0_pins: i2c0-pins {
 				function = "i2c0";
 				pins = "p0-7", "p0-8";
+			};
+
+			i2c1_pins: i2c1-pins {
+				function = "i2c1";
+				pins = "p0-9", "p0-10";
 			};
 
 			mdio0_pins: mdio0-pins {
@@ -333,6 +339,21 @@
 			ssp0_pins: ssp0-pins {
 				function = "ssp0";
 				pins = "p1-0", "p1-1", "p1-2", "p1-3", "p1-4";
+			};
+
+			/*
+			 * Only p1-7 (DIN, pin 22) and p1-9 (CCLK, pin 24) feed
+			 * the FTTR SRAM FPGA Slave Serial loader; p1-8 (pin 23,
+			 * &gpio1 7) is the green:net LED and must never be added.
+			 */
+			ssp1_pins: ssp1-pins {
+				function = "ssp1";
+				pins = "p1-7", "p1-9";
+			};
+
+			ssp1_idle_pins: ssp1-idle-pins {
+				function = "gpio";
+				pins = "p1-7", "p1-9";
 			};
 
 			pcie0_pins: pcie0-pins {
@@ -613,6 +634,21 @@
 			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP0>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&ssp0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		ssp1: spi@14f06000 {
+			compatible = "zte,zx279133-ssp";
+			reg = <0x0 0x14f06000 0x0 0x1000>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_SSP1_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_SSP1_WCLK>;
+			clock-names = "pclk", "wclk";
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP1>;
+			pinctrl-names = "default", "active";
+			pinctrl-0 = <&ssp1_idle_pins>;
+			pinctrl-1 = <&ssp1_pins>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";

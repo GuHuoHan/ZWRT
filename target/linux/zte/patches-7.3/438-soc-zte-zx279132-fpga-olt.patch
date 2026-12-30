@@ -1,0 +1,1136 @@
+From: ZWRT Maintainers <maintainers@zwrt.local>
+Subject: [PATCH] soc: zte: add ZX279132 FTTR SRAM FPGA loader and OEM FPP15 OLT driver
+
+Add a dedicated driver for ZX279132 FTTR master gateways (G7615 V1, G7615A,
+HX5-FM1Pro, G100), completely decoupled from ZX279201:
+
+- Stream Xilinx 7-Series or Pango PG2L100H bitstreams over SSP1 Slave Serial
+  (DIN p1-7, CCLK p1-9; p1-8 green:net LED untouched) with active-low PROG_B
+  (10 ms low + 100 ms SRAM clear wait), 4-register SSP0 readiness verification
+  (0x0000 x2, 0x0005, 0x4035, 0x4400) and fail-closed optical TX inhibit.
+- Expose the OEM 16-byte /dev/peripheral ABI (0x35 7-byte read, 0x36 7-byte
+  write with trailing latch clock byte, and 0x37 laser dead-man lease timer)
+  plus sysfs telemetry (olt_type, fpga_state, fpga_vendor, fpga_version,
+  fpga_uid, integer XADC fpga_temp_mc, and fpga_reload).
+
+---
+--- /dev/null
++++ b/Documentation/devicetree/bindings/soc/zte/zte,zx279132-fpga-olt.yaml
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/soc/zte/zte,zx279132-fpga-olt.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: ZTE ZX279132 Downstream FTTR SRAM FPGA Loader and FPP15 OLT Interface
++
++maintainers:
++  - ZWRT Maintainers <maintainers@zwrt.local>
++
++description: |
++  ZX279132 FTTR master gateways (ZTE ZXHN G7615 V1, G7615A, HX5-FM1Pro, G100)
++  implement their downstream GPON mini-OLT MAC inside an external SRAM FPGA
++  (Xilinx 7-Series or Pango PG2L100H). Bitstream loading runs MSB-first over
++  SSP1 Slave Serial (DIN p1-7, CCLK p1-9) controlled by PROG_B (gpio3.15) and
++  optional FPGA_RST_N (gpio4.2), while runtime register control uses the OEM
++  15-bit word-addressed 7-byte SPI frame protocol over SSP0 CS0.
++
++properties:
++  compatible:
++    enum:
++      - zte,zx279132-fpga-olt
++      - zte,zx279132-fpga-loader
++
++  reg:
++    maxItems: 1
++
++  spi-max-frequency: true
++
++  zte,tx-stream:
++    type: boolean
++    description: Enable SSP TX-only FIFO streaming for Slave Serial bitstream load.
++
++  zte,loader-spi:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the SSP1 zte,zx279132-fpga-loader SPI child node.
++
++  zte,fttr-i2c:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the I2C controller wired to the FTTR BoB transceiver.
++
++  zte,fttr-bob:
++    $ref: /schemas/types.yaml#/definitions/string
++    enum: [ux3326, ux3326s]
++    description: Downstream FTTR GPON BoB transceiver model on zte,fttr-i2c.
++
++  prog-b-gpios:
++    maxItems: 1
++    description: Active-low FPGA configuration SRAM clear line (FPGA_CFG_PROG_B).
++
++  reset-gpios:
++    maxItems: 1
++    description: Optional active-low FPGA logic reset line (FPGA_RST_N).
++
++required:
++  - compatible
++  - reg
++
++allOf:
++  - $ref: /schemas/spi/spi-peripheral-props.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: zte,zx279132-fpga-olt
++    then:
++      required:
++        - zte,loader-spi
++        - prog-b-gpios
++
++unevaluatedProperties: false
+--- a/drivers/soc/zte/Kconfig
++++ b/drivers/soc/zte/Kconfig
+@@ -18,3 +18,12 @@
+ 	  are skipped here as well, so a block filesystem such as squashfs can
+ 	  be mounted through mtdblock. The device only exists when the
+ 	  bootloader reports a selected slot with a non-empty rootfs.
++
++config ZTE_ZX279132_FPGA_OLT
++	tristate "ZTE ZX279132 FTTR SRAM FPGA loader and OEM FPP15 OLT interface"
++	depends on ARM64 && OF && SPI && GPIOLIB
++	help
++	  Load the downstream FTTR GPON mini-OLT SRAM FPGA bitstream (Xilinx
++	  7-Series or Pango PG2L100H) over SSP1 Slave Serial and expose the OEM
++	  15-bit FPP SPI register protocol and laser dead-man lease watchdog on
++	  /dev/peripheral over SSP0 for ZTE ZX279132 FTTR master gateways.
+--- a/drivers/soc/zte/Makefile
++++ b/drivers/soc/zte/Makefile
+@@ -2,3 +2,4 @@
+ 
+ obj-$(CONFIG_ZTE_ZX279133_BOOTINFO) += zx279133-bootinfo.o
+ obj-$(CONFIG_ZTE_ZX279133_ROOTFS) += zx279133-rootfs.o
++obj-$(CONFIG_ZTE_ZX279132_FPGA_OLT) += zx279132-fpga-olt.o
+--- /dev/null
++++ b/drivers/soc/zte/zx279132-fpga-olt.c
+@@ -0,0 +1,1020 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279132 Downstream FTTR SRAM FPGA Loader & OEM 15-bit FPP SPI Interface
++ *
++ * ZX279132 FTTR master gateways (G7615 V1, G7615A, HX5-FM1Pro, G100) do NOT
++ * have a ZX279201 companion ASIC. Instead they use an external SRAM FPGA
++ * (Xilinx 7-Series or Pango PG2L100H) paired with a UX3326 BoB transceiver:
++ *
++ *  1. Bitstream configuration (replaces OEM fpga_download.ko):
++ *     - SSP1 TX-only Slave Serial stream on DIN=p1-7, CCLK=p1-9 (leaving p1-8
++ *       untouched for the front-panel green:net LED).
++ *     - Active-low PROG_B (gpio3.15) asserted >= 10 ms, released high, then
++ *       waited 100 ms so Pango PG2L100H completes internal SRAM clear before
++ *       the first CCLK edge.
++ *     - Post-load readiness check over SSP0 (0x0000 version x2, 0x0005
++ *       init_sta & 0x15 == 0x15, 0x4035 gpon_initial_done & 1, and fail-closed
++ *       0x4400 dtx_tx_cfg pondis_soft=1, txen=0). Never touches GPIO 28
++ *       (p2-3 upstream XGPON PON_BEN).
++ *
++ *  2. Control plane /dev/peripheral (replaces OEM peripheral.ko + bspdriver.ko):
++ *     - Binary-compatible 16-byte struct zx132_fpga_kreq:
++ *       * ioctl 0x35 (READ):  7-byte full-duplex transfer {hi7, lo8, 0x00,
++ *         rx_be32[0..3]} -> CPU-endian u32 stored at offset 12.
++ *       * ioctl 0x36 (WRITE): 7-byte transfer {0x80|hi7, lo8, val_be32[0..3],
++ *         0x00} including the mandatory trailing latch clock byte.
++ *       * ioctl _IOWR('z', 0x37, __u32) (LASER_LEASE): kernel dead-man timer
++ *         that forces 0x4400 txen=0, pondis_soft=1 if zte-fttrd crashes or
++ *         stops renewing its lease.
++ */
++
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/firmware.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/ioctl.h>
++#include <linux/jiffies.h>
++#include <linux/list.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define ZX132_FPGA_IOC_READ		0x35U
++#define ZX132_FPGA_IOC_WRITE		0x36U
++#define ZX132_FPGA_IOC_LASER_LEASE	_IOWR('z', 0x37, __u32)
++
++#define ZX132_FPGA_MAX_REG		0x4effU
++#define ZX132_FPGA_FRAME_LEN		7U
++#define ZX132_FPGA_STREAM_CHUNK		4096U
++#define ZX132_FPGA_TRAILER_LEN		64U
++#define ZX132_FPGA_MIN_FW_SIZE		65536U
++#define ZX132_FPGA_MAX_FW_SIZE		(8U * 1024U * 1024U)
++#define ZX132_FPGA_MAX_LEASE_MS		60000U
++
++/* Verified OEM 15-bit FPP word addresses (xpondrvARM32.bin g_fpp_reg_info) */
++#define ZX132_REG_VERSION_DATA		0x0000U
++#define ZX132_REG_INIT_STA		0x0005U
++#define ZX132_INIT_STA_READY_MASK	0x0015U
++#define ZX132_REG_XADC_TEMP		0x000fU
++#define ZX132_REG_UID0			0x0010U
++#define ZX132_REG_UID1			0x0011U
++#define ZX132_REG_UID2			0x0012U
++#define ZX132_REG_GPON_INIT_DONE	0x4035U
++#define ZX132_REG_DTX_TX_CFG		0x4400U
++#define ZX132_DTX_PONDIS_SOFT		BIT(0)
++#define ZX132_DTX_TXEN			BIT(1)
++#define ZX132_DTX_SAFE_DEFAULT		0x00000005U
++
++struct zx132_fpga_kreq {
++	u8 bus;
++	u8 cs;
++	u8 frame[7];
++	u8 pad[3];
++	__le32 val;
++};
++static_assert(sizeof(struct zx132_fpga_kreq) == 16);
++
++enum zx132_fpga_state {
++	ZX132_FPGA_UNINITIALIZED = 0,
++	ZX132_FPGA_MISSING_BITSTREAM,
++	ZX132_FPGA_ABSENT_HW,
++	ZX132_FPGA_LOAD_FAILED,
++	ZX132_FPGA_READY,
++};
++
++struct zx132_fpga_fw_cand {
++	const char *path;
++	const char *tag;
++};
++
++static const struct zx132_fpga_fw_cand zx132_fpga_cands[] = {
++	{ "zte/fpga_firmware.bin", "xilinx" },
++	{ "zte/fpga_firmware_zg.bin", "pango-zg" },
++	{ "zte/fpga_firmware_zg_5.bin", "pango-zg5" },
++};
++
++struct zx132_fpga_loader {
++	struct spi_device *spi;
++	struct pinctrl *pinctrl;
++	bool put_ctrl_pinctrl;
++	struct pinctrl_state *pins_default;
++	struct pinctrl_state *pins_active;
++	struct list_head node;
++};
++
++struct zx132_fpga_olt {
++	struct spi_device *spi;
++	struct zx132_fpga_loader *loader;
++	struct gpio_desc *prog_b;
++	struct gpio_desc *reset;
++	struct mutex lock; /* Serializes SPI0/SPI1 access, reload, and lease */
++
++	u8 *stream_buf;
++	u8 tx_buf[8];
++	u8 rx_buf[8];
++
++	enum zx132_fpga_state state;
++	char vendor[16];
++	char fw_name[48];
++	u32 version;
++	u32 uid[3];
++	int preferred_cand;
++
++	struct delayed_work lease_work;
++	const struct file *lease_owner;
++	bool lease_armed;
++	bool lease_expired;
++
++	struct miscdevice miscdev;
++	bool misc_registered;
++};
++
++static DEFINE_MUTEX(g_zx132_loaders_lock);
++static LIST_HEAD(g_zx132_loaders);
++
++static const char *zx132_fpga_state_str(enum zx132_fpga_state st)
++{
++	switch (st) {
++	case ZX132_FPGA_READY:
++		return "ready";
++	case ZX132_FPGA_MISSING_BITSTREAM:
++		return "missing_bitstream";
++	case ZX132_FPGA_ABSENT_HW:
++		return "absent_hw";
++	case ZX132_FPGA_LOAD_FAILED:
++		return "load_failed";
++	default:
++		return "uninitialized";
++	}
++}
++
++static bool zx132_fpga_reg_valid(u16 w15)
++{
++	return w15 <= ZX132_FPGA_MAX_REG;
++}
++
++static int zx132_fpga_spi_read_locked(struct zx132_fpga_olt *priv, u16 w15,
++				      u32 *val)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = priv->tx_buf,
++		.rx_buf = priv->rx_buf,
++		.len = ZX132_FPGA_FRAME_LEN,
++		.bits_per_word = 8,
++	};
++	int ret;
++
++	if (!zx132_fpga_reg_valid(w15))
++		return -EACCES;
++
++	memset(priv->tx_buf, 0, sizeof(priv->tx_buf));
++	memset(priv->rx_buf, 0, sizeof(priv->rx_buf));
++	priv->tx_buf[0] = (u8)((w15 >> 8) & 0x7fU);
++	priv->tx_buf[1] = (u8)(w15 & 0xffU);
++	priv->tx_buf[2] = 0x00U;
++
++	ret = spi_sync_transfer(priv->spi, &xfer, 1);
++	if (ret)
++		return ret;
++
++	*val = get_unaligned_be32(&priv->rx_buf[3]);
++	return 0;
++}
++
++static int zx132_fpga_spi_write_locked(struct zx132_fpga_olt *priv, u16 w15,
++				       u32 val)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = priv->tx_buf,
++		.len = ZX132_FPGA_FRAME_LEN,
++		.bits_per_word = 8,
++	};
++
++	if (!zx132_fpga_reg_valid(w15))
++		return -EACCES;
++
++	priv->tx_buf[0] = (u8)(0x80U | ((w15 >> 8) & 0x7fU));
++	priv->tx_buf[1] = (u8)(w15 & 0xffU);
++	put_unaligned_be32(val, &priv->tx_buf[2]);
++	priv->tx_buf[6] = 0x00U; /* Mandatory OEM 7th trailing latch byte */
++
++	return spi_sync_transfer(priv->spi, &xfer, 1);
++}
++
++static int zx132_fpga_force_laser_off_locked(struct zx132_fpga_olt *priv,
++					     u32 *out_cfg)
++{
++	u32 cur = 0, next;
++	int ret;
++
++	ret = zx132_fpga_spi_read_locked(priv, ZX132_REG_DTX_TX_CFG, &cur);
++	if (ret || cur == 0U || cur == U32_MAX)
++		next = ZX132_DTX_SAFE_DEFAULT;
++	else
++		next = (cur & ~ZX132_DTX_TXEN) | ZX132_DTX_PONDIS_SOFT;
++
++	ret = zx132_fpga_spi_write_locked(priv, ZX132_REG_DTX_TX_CFG, next);
++	if (!ret && out_cfg)
++		*out_cfg = next;
++	return ret;
++}
++
++static void zx132_fpga_hold_reset_locked(struct zx132_fpga_olt *priv)
++{
++	if (priv->prog_b)
++		gpiod_set_value_cansleep(priv->prog_b, 1);
++	if (priv->reset)
++		gpiod_set_value_cansleep(priv->reset, 1);
++}
++
++static const char *zx132_fpga_detect_vendor(const struct firmware *fw,
++					    const char *fallback)
++{
++	size_t limit = min_t(size_t, fw->size, 256U);
++	size_t i;
++
++	for (i = 0; i + 4 <= limit; i++) {
++		u32 w = get_unaligned_be32(&fw->data[i]);
++
++		if (w == 0xaa995566U || w == 0x5599aa66U)
++			return "xilinx";
++	}
++	return fallback;
++}
++
++static int zx132_fpga_stream_bitstream_locked(struct zx132_fpga_olt *priv,
++					      const struct firmware *fw)
++{
++	struct zx132_fpga_loader *ldr = priv->loader;
++	size_t off = 0;
++	int ret;
++
++	if (ldr->pinctrl && ldr->pins_active) {
++		ret = pinctrl_select_state(ldr->pinctrl, ldr->pins_active);
++		if (ret)
++			return ret;
++	}
++
++	while (off < fw->size) {
++		size_t chunk = min_t(size_t, fw->size - off,
++				     ZX132_FPGA_STREAM_CHUNK);
++		struct spi_transfer xfer = {
++			.tx_buf = priv->stream_buf,
++			.len = chunk,
++			.bits_per_word = 8,
++		};
++
++		memcpy(priv->stream_buf, fw->data + off, chunk);
++		ret = spi_sync_transfer(ldr->spi, &xfer, 1);
++		if (ret)
++			goto out_pins;
++		off += chunk;
++		cond_resched();
++	}
++
++	memset(priv->stream_buf, 0xff, ZX132_FPGA_TRAILER_LEN);
++	{
++		struct spi_transfer trailer = {
++			.tx_buf = priv->stream_buf,
++			.len = ZX132_FPGA_TRAILER_LEN,
++			.bits_per_word = 8,
++		};
++
++		ret = spi_sync_transfer(ldr->spi, &trailer, 1);
++	}
++
++out_pins:
++	if (ldr->pinctrl && ldr->pins_default)
++		pinctrl_select_state(ldr->pinctrl, ldr->pins_default);
++	return ret;
++}
++
++static int zx132_fpga_verify_ready_locked(struct zx132_fpga_olt *priv,
++					  bool *saw_bus_life)
++{
++	u32 ver1 = 0, ver2 = 0, init = 0, done = 0, tx = 0;
++	int attempt, ret;
++
++	*saw_bus_life = false;
++
++	for (attempt = 0; attempt < 10; attempt++) {
++		ret = zx132_fpga_spi_read_locked(priv, ZX132_REG_VERSION_DATA,
++						 &ver1);
++		if (ret)
++			return ret;
++		ret = zx132_fpga_spi_read_locked(priv, ZX132_REG_VERSION_DATA,
++						 &ver2);
++		if (ret)
++			return ret;
++		if (ver1 != 0U && ver1 != U32_MAX && ver1 == ver2) {
++			*saw_bus_life = true;
++			ret = zx132_fpga_spi_read_locked(priv,
++							 ZX132_REG_INIT_STA,
++							 &init);
++			if (ret)
++				return ret;
++			ret = zx132_fpga_spi_read_locked(priv,
++							 ZX132_REG_GPON_INIT_DONE,
++							 &done);
++			if (ret)
++				return ret;
++			if ((init & ZX132_INIT_STA_READY_MASK) ==
++			    ZX132_INIT_STA_READY_MASK &&
++			    (done & BIT(0)))
++				break;
++		}
++		msleep(20);
++	}
++
++	if (attempt == 10)
++		return -EIO;
++
++	/* Enforce fail-closed optical TX inhibit on 0x4400 before Ready */
++	ret = zx132_fpga_force_laser_off_locked(priv, NULL);
++	if (ret)
++		return ret;
++	ret = zx132_fpga_spi_read_locked(priv, ZX132_REG_DTX_TX_CFG, &tx);
++	if (ret)
++		return ret;
++	if ((tx & (ZX132_DTX_TXEN | ZX132_DTX_PONDIS_SOFT)) !=
++	    ZX132_DTX_PONDIS_SOFT)
++		return -EPERM;
++
++	priv->version = ver1;
++	(void)zx132_fpga_spi_read_locked(priv, ZX132_REG_UID0, &priv->uid[0]);
++	(void)zx132_fpga_spi_read_locked(priv, ZX132_REG_UID1, &priv->uid[1]);
++	(void)zx132_fpga_spi_read_locked(priv, ZX132_REG_UID2, &priv->uid[2]);
++	return 0;
++}
++
++static int zx132_fpga_try_candidate_locked(struct zx132_fpga_olt *priv,
++					   int idx, bool *found_file,
++					   bool *saw_bus_life)
++{
++	const struct zx132_fpga_fw_cand *cand = &zx132_fpga_cands[idx];
++	struct device *dev = &priv->spi->dev;
++	const struct firmware *fw = NULL;
++	int ret;
++
++	ret = request_firmware_direct(&fw, cand->path, dev);
++	if (ret)
++		return ret;
++
++	*found_file = true;
++	if (fw->size < ZX132_FPGA_MIN_FW_SIZE ||
++	    fw->size > ZX132_FPGA_MAX_FW_SIZE) {
++		dev_warn(dev, "rejecting %s with invalid size %zu\n",
++			 cand->path, fw->size);
++		release_firmware(fw);
++		return -EINVAL;
++	}
++
++	/*
++	 * Assert active-low FPGA_RST_N and PROG_B for >= 10 ms, then release
++	 * high and wait 100 ms (mandatory Pango PG2L100H SRAM clear delay).
++	 */
++	if (priv->reset)
++		gpiod_set_value_cansleep(priv->reset, 1);
++	gpiod_set_value_cansleep(priv->prog_b, 1);
++	usleep_range(10000, 12000);
++
++	if (priv->reset)
++		gpiod_set_value_cansleep(priv->reset, 0);
++	gpiod_set_value_cansleep(priv->prog_b, 0);
++	msleep(100);
++
++	ret = zx132_fpga_stream_bitstream_locked(priv, fw);
++	if (!ret) {
++		msleep(50);
++		ret = zx132_fpga_verify_ready_locked(priv, saw_bus_life);
++	}
++
++	if (!ret) {
++		const char *vtag = zx132_fpga_detect_vendor(fw, cand->tag);
++
++		strscpy(priv->vendor, vtag, sizeof(priv->vendor));
++		strscpy(priv->fw_name, cand->path, sizeof(priv->fw_name));
++		priv->preferred_cand = idx;
++		priv->state = ZX132_FPGA_READY;
++		dev_info(dev,
++			 "FPGA ready (%s, %s, %zu B, ver=0x%08x, uid=%08x%08x%08x)\n",
++			 priv->vendor, priv->fw_name, fw->size, priv->version,
++			 priv->uid[0], priv->uid[1], priv->uid[2]);
++	}
++
++	release_firmware(fw);
++	return ret;
++}
++
++static int zx132_fpga_load_and_verify_locked(struct zx132_fpga_olt *priv)
++{
++	bool found_any = false, saw_life = false;
++	int n = ARRAY_SIZE(zx132_fpga_cands);
++	int step, ret = -ENOENT;
++
++	priv->lease_armed = false;
++	priv->lease_expired = false;
++	priv->lease_owner = NULL;
++	priv->version = 0;
++	memset(priv->uid, 0, sizeof(priv->uid));
++
++	for (step = 0; step < n; step++) {
++		bool life = false;
++		int idx = (priv->preferred_cand + step) % n;
++
++		ret = zx132_fpga_try_candidate_locked(priv, idx, &found_any,
++						      &life);
++		if (life)
++			saw_life = true;
++		if (!ret)
++			return 0;
++	}
++
++	zx132_fpga_hold_reset_locked(priv);
++	strscpy(priv->vendor, "none", sizeof(priv->vendor));
++	priv->fw_name[0] = '\0';
++
++	if (!found_any) {
++		priv->state = ZX132_FPGA_MISSING_BITSTREAM;
++		dev_info(&priv->spi->dev,
++			 "no FPGA bitstream in /lib/firmware/zte/, standing by\n");
++		return -ENOENT;
++	}
++
++	priv->state = saw_life ? ZX132_FPGA_LOAD_FAILED : ZX132_FPGA_ABSENT_HW;
++	dev_warn(&priv->spi->dev,
++		 "FPGA bitstream load did not reach ready state (%s)\n",
++		 zx132_fpga_state_str(priv->state));
++	return -EIO;
++}
++
++static void zx132_fpga_lease_work_fn(struct work_struct *work)
++{
++	struct zx132_fpga_olt *priv =
++		container_of(to_delayed_work(work), struct zx132_fpga_olt,
++			     lease_work);
++	u32 cfg = 0;
++
++	mutex_lock(&priv->lock);
++	if (priv->lease_armed && priv->state == ZX132_FPGA_READY) {
++		(void)zx132_fpga_force_laser_off_locked(priv, &cfg);
++		priv->lease_armed = false;
++		priv->lease_expired = true;
++		dev_warn(&priv->spi->dev,
++			 "laser lease expired, forced 1490nm TX off (0x4400=0x%08x)\n",
++			 cfg);
++	}
++	mutex_unlock(&priv->lock);
++}
++
++static int zx132_fpga_periph_open(struct inode *inode, struct file *filp)
++{
++	struct miscdevice *m = filp->private_data;
++	struct zx132_fpga_olt *priv =
++		container_of(m, struct zx132_fpga_olt, miscdev);
++
++	filp->private_data = priv;
++	return 0;
++}
++
++static int zx132_fpga_periph_release(struct inode *inode, struct file *filp)
++{
++	struct zx132_fpga_olt *priv = filp->private_data;
++	bool need_cancel = false;
++
++	mutex_lock(&priv->lock);
++	if (priv->lease_owner == filp) {
++		if (priv->lease_armed && priv->state == ZX132_FPGA_READY) {
++			u32 cfg = 0;
++
++			(void)zx132_fpga_force_laser_off_locked(priv, &cfg);
++			dev_info(&priv->spi->dev,
++				 "owner closed fd with active lease, forced laser off (0x4400=0x%08x)\n",
++				 cfg);
++		}
++		priv->lease_armed = false;
++		priv->lease_expired = false;
++		priv->lease_owner = NULL;
++		need_cancel = true;
++	}
++	mutex_unlock(&priv->lock);
++
++	if (need_cancel)
++		cancel_delayed_work_sync(&priv->lease_work);
++	return 0;
++}
++
++static long zx132_fpga_ioctl_rw(struct zx132_fpga_olt *priv, unsigned int cmd,
++				void __user *argp)
++{
++	struct zx132_fpga_kreq req;
++	u16 w15;
++	u32 val = 0;
++	int ret;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++
++	w15 = ((u16)(req.frame[0] & 0x7fU) << 8) | req.frame[1];
++	if (!zx132_fpga_reg_valid(w15))
++		return -EACCES;
++
++	mutex_lock(&priv->lock);
++	if (priv->state != ZX132_FPGA_READY) {
++		mutex_unlock(&priv->lock);
++		return -ENODEV;
++	}
++
++	if (cmd == ZX132_FPGA_IOC_READ) {
++		if (req.frame[0] & 0x80U) {
++			mutex_unlock(&priv->lock);
++			return -EINVAL;
++		}
++		ret = zx132_fpga_spi_read_locked(priv, w15, &val);
++		if (!ret)
++			req.val = cpu_to_le32(val);
++	} else {
++		if (!(req.frame[0] & 0x80U)) {
++			mutex_unlock(&priv->lock);
++			return -EINVAL;
++		}
++		val = get_unaligned_be32(&req.frame[2]);
++		ret = zx132_fpga_spi_write_locked(priv, w15, val);
++	}
++	mutex_unlock(&priv->lock);
++
++	if (ret)
++		return ret;
++	if (cmd == ZX132_FPGA_IOC_READ &&
++	    copy_to_user(argp, &req, sizeof(req)))
++		return -EFAULT;
++	return 0;
++}
++
++static long zx132_fpga_ioctl_lease(struct zx132_fpga_olt *priv,
++				   struct file *filp, void __user *argp)
++{
++	u32 lease_ms = 0;
++	bool disarmed = false;
++	long ret = 0;
++
++	if (copy_from_user(&lease_ms, argp, sizeof(lease_ms)))
++		return -EFAULT;
++	if (lease_ms > ZX132_FPGA_MAX_LEASE_MS)
++		return -EINVAL;
++
++	mutex_lock(&priv->lock);
++	if (priv->state != ZX132_FPGA_READY) {
++		mutex_unlock(&priv->lock);
++		return -ENODEV;
++	}
++
++	if (lease_ms == 0U) {
++		priv->lease_armed = false;
++		priv->lease_expired = false;
++		if (priv->lease_owner == filp)
++			priv->lease_owner = NULL;
++		disarmed = true;
++	} else if (priv->lease_expired && priv->lease_owner == filp) {
++		priv->lease_expired = false;
++		priv->lease_armed = false;
++		priv->lease_owner = NULL;
++		ret = -ETIMEDOUT;
++	} else {
++		priv->lease_owner = filp;
++		priv->lease_armed = true;
++		priv->lease_expired = false;
++		mod_delayed_work(system_wq, &priv->lease_work,
++				 msecs_to_jiffies(lease_ms));
++	}
++	mutex_unlock(&priv->lock);
++
++	if (disarmed)
++		cancel_delayed_work_sync(&priv->lease_work);
++	return ret;
++}
++
++static long zx132_fpga_periph_ioctl(struct file *filp, unsigned int cmd,
++				    unsigned long arg)
++{
++	struct zx132_fpga_olt *priv = filp->private_data;
++	void __user *argp = (void __user *)arg;
++
++	switch (cmd) {
++	case ZX132_FPGA_IOC_READ:
++	case ZX132_FPGA_IOC_WRITE:
++		return zx132_fpga_ioctl_rw(priv, cmd, argp);
++	case ZX132_FPGA_IOC_LASER_LEASE:
++		return zx132_fpga_ioctl_lease(priv, filp, argp);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations zx132_fpga_periph_fops = {
++	.owner = THIS_MODULE,
++	.open = zx132_fpga_periph_open,
++	.release = zx132_fpga_periph_release,
++	.unlocked_ioctl = zx132_fpga_periph_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static ssize_t olt_type_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	return sysfs_emit(buf, "zx279132-fpga\n");
++}
++static DEVICE_ATTR_RO(olt_type);
++
++static ssize_t fpga_state_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	enum zx132_fpga_state st;
++
++	mutex_lock(&priv->lock);
++	st = priv->state;
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%s\n", zx132_fpga_state_str(st));
++}
++static DEVICE_ATTR_RO(fpga_state);
++
++static ssize_t fpga_vendor_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	char vendor[16];
++
++	mutex_lock(&priv->lock);
++	strscpy(vendor, priv->vendor, sizeof(vendor));
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%s\n", vendor);
++}
++static DEVICE_ATTR_RO(fpga_vendor);
++
++static ssize_t fpga_version_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	u32 ver;
++
++	mutex_lock(&priv->lock);
++	ver = priv->version;
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "0x%08x\n", ver);
++}
++static DEVICE_ATTR_RO(fpga_version);
++
++static ssize_t fpga_uid_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	u32 u0, u1, u2;
++
++	mutex_lock(&priv->lock);
++	u0 = priv->uid[0];
++	u1 = priv->uid[1];
++	u2 = priv->uid[2];
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%08x%08x%08x\n", u0, u1, u2);
++}
++static DEVICE_ATTR_RO(fpga_uid);
++
++static ssize_t fpga_temp_mc_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	u32 raw = 0;
++	s64 temp_mc;
++	int ret;
++
++	mutex_lock(&priv->lock);
++	if (priv->state != ZX132_FPGA_READY) {
++		mutex_unlock(&priv->lock);
++		return -ENODEV;
++	}
++	ret = zx132_fpga_spi_read_locked(priv, ZX132_REG_XADC_TEMP, &raw);
++	mutex_unlock(&priv->lock);
++
++	if (ret)
++		return ret;
++	if (raw == 0U || raw == U32_MAX)
++		return -EIO;
++
++	temp_mc = (((s64)(raw >> 20) * 503975LL) >> 12) - 273150LL;
++	return sysfs_emit(buf, "%lld\n", temp_mc);
++}
++static DEVICE_ATTR_RO(fpga_temp_mc);
++
++static ssize_t fpga_reload_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	bool trig = false;
++	int ret;
++
++	ret = kstrtobool(buf, &trig);
++	if (ret)
++		return ret;
++	if (!trig)
++		return -EINVAL;
++
++	cancel_delayed_work_sync(&priv->lease_work);
++	mutex_lock(&priv->lock);
++	ret = zx132_fpga_load_and_verify_locked(priv);
++	mutex_unlock(&priv->lock);
++	return ret ? ret : (ssize_t)count;
++}
++static DEVICE_ATTR_WO(fpga_reload);
++
++static struct attribute *zx132_fpga_attrs[] = {
++	&dev_attr_olt_type.attr,
++	&dev_attr_fpga_state.attr,
++	&dev_attr_fpga_vendor.attr,
++	&dev_attr_fpga_version.attr,
++	&dev_attr_fpga_uid.attr,
++	&dev_attr_fpga_temp_mc.attr,
++	&dev_attr_fpga_reload.attr,
++	NULL,
++};
++
++static const struct attribute_group zx132_fpga_attr_group = {
++	.attrs = zx132_fpga_attrs,
++};
++
++static struct zx132_fpga_loader *
++zx132_fpga_find_loader(const struct device_node *np)
++{
++	struct zx132_fpga_loader *entry;
++
++	mutex_lock(&g_zx132_loaders_lock);
++	list_for_each_entry(entry, &g_zx132_loaders, node) {
++		if (entry->spi->dev.of_node == np) {
++			get_device(&entry->spi->dev);
++			mutex_unlock(&g_zx132_loaders_lock);
++			return entry;
++		}
++	}
++	mutex_unlock(&g_zx132_loaders_lock);
++	return NULL;
++}
++
++static int zx132_fpga_loader_probe(struct spi_device *spi)
++{
++	struct zx132_fpga_loader *ldr;
++	int ret;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret,
++				     "failed to setup SSP1 loader\n");
++
++	ldr = devm_kzalloc(&spi->dev, sizeof(*ldr), GFP_KERNEL);
++	if (!ldr)
++		return -ENOMEM;
++
++	ldr->spi = spi;
++	ldr->pinctrl = devm_pinctrl_get(&spi->dev);
++	if (!IS_ERR(ldr->pinctrl)) {
++		ldr->pins_default = pinctrl_lookup_state(ldr->pinctrl,
++							 "default");
++		ldr->pins_active = pinctrl_lookup_state(ldr->pinctrl,
++							"active");
++	}
++	if (IS_ERR_OR_NULL(ldr->pins_active) && spi->controller &&
++	    spi->controller->dev.parent) {
++		struct pinctrl *cp = pinctrl_get(spi->controller->dev.parent);
++
++		if (!IS_ERR(cp)) {
++			ldr->pinctrl = cp;
++			ldr->put_ctrl_pinctrl = true;
++			ldr->pins_default = pinctrl_lookup_state(cp, "default");
++			ldr->pins_active = pinctrl_lookup_state(cp, "active");
++		}
++	}
++	if (IS_ERR(ldr->pins_default))
++		ldr->pins_default = NULL;
++	if (IS_ERR(ldr->pins_active))
++		ldr->pins_active = NULL;
++	if (ldr->pinctrl && ldr->pins_default)
++		pinctrl_select_state(ldr->pinctrl, ldr->pins_default);
++
++	spi_set_drvdata(spi, ldr);
++	mutex_lock(&g_zx132_loaders_lock);
++	list_add_tail(&ldr->node, &g_zx132_loaders);
++	mutex_unlock(&g_zx132_loaders_lock);
++	return 0;
++}
++
++static void zx132_fpga_loader_remove(struct spi_device *spi)
++{
++	struct zx132_fpga_loader *ldr = spi_get_drvdata(spi);
++
++	mutex_lock(&g_zx132_loaders_lock);
++	list_del(&ldr->node);
++	mutex_unlock(&g_zx132_loaders_lock);
++
++	if (ldr->put_ctrl_pinctrl && ldr->pinctrl)
++		pinctrl_put(ldr->pinctrl);
++}
++
++static int zx132_fpga_olt_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct device_node *loader_np;
++	struct zx132_fpga_loader *ldr;
++	struct zx132_fpga_olt *priv;
++	int ret;
++
++	loader_np = of_parse_phandle(dev->of_node, "zte,loader-spi", 0);
++	if (!loader_np)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing zte,loader-spi phandle\n");
++
++	ldr = zx132_fpga_find_loader(loader_np);
++	of_node_put(loader_np);
++	if (!ldr)
++		return -EPROBE_DEFER;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret) {
++		put_device(&ldr->spi->dev);
++		return dev_err_probe(dev, ret, "failed to setup SSP0 OLT\n");
++	}
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv) {
++		put_device(&ldr->spi->dev);
++		return -ENOMEM;
++	}
++
++	priv->stream_buf = devm_kzalloc(dev, ZX132_FPGA_STREAM_CHUNK,
++					GFP_KERNEL);
++	if (!priv->stream_buf) {
++		put_device(&ldr->spi->dev);
++		return -ENOMEM;
++	}
++
++	priv->spi = spi;
++	priv->loader = ldr;
++	mutex_init(&priv->lock);
++	INIT_DELAYED_WORK(&priv->lease_work, zx132_fpga_lease_work_fn);
++	strscpy(priv->vendor, "none", sizeof(priv->vendor));
++
++	priv->prog_b = devm_gpiod_get(dev, "prog-b", GPIOD_OUT_HIGH);
++	if (IS_ERR(priv->prog_b)) {
++		ret = PTR_ERR(priv->prog_b);
++		put_device(&ldr->spi->dev);
++		return dev_err_probe(dev, ret, "failed to get prog-b-gpios\n");
++	}
++
++	priv->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(priv->reset)) {
++		ret = PTR_ERR(priv->reset);
++		put_device(&ldr->spi->dev);
++		return dev_err_probe(dev, ret, "failed to get reset-gpios\n");
++	}
++
++	spi_set_drvdata(spi, priv);
++
++	/*
++	 * Load FPGA bitstream if available in /lib/firmware/zte/. Missing
++	 * firmware or depopulated hardware enters quiet low-power standby
++	 * while still exposing sysfs and /dev/peripheral for hot reload.
++	 */
++	mutex_lock(&priv->lock);
++	(void)zx132_fpga_load_and_verify_locked(priv);
++	mutex_unlock(&priv->lock);
++
++	ret = devm_device_add_group(dev, &zx132_fpga_attr_group);
++	if (ret) {
++		mutex_lock(&priv->lock);
++		zx132_fpga_hold_reset_locked(priv);
++		mutex_unlock(&priv->lock);
++		put_device(&ldr->spi->dev);
++		return dev_err_probe(dev, ret, "failed to add sysfs group\n");
++	}
++
++	priv->miscdev.minor = MISC_DYNAMIC_MINOR;
++	priv->miscdev.name = "peripheral";
++	priv->miscdev.parent = dev;
++	priv->miscdev.fops = &zx132_fpga_periph_fops;
++	ret = misc_register(&priv->miscdev);
++	if (ret) {
++		mutex_lock(&priv->lock);
++		zx132_fpga_hold_reset_locked(priv);
++		mutex_unlock(&priv->lock);
++		put_device(&ldr->spi->dev);
++		return dev_err_probe(dev, ret,
++				     "failed to register /dev/peripheral\n");
++	}
++	priv->misc_registered = true;
++	return 0;
++}
++
++static void zx132_fpga_olt_remove(struct spi_device *spi)
++{
++	struct zx132_fpga_olt *priv = spi_get_drvdata(spi);
++
++	if (priv->misc_registered)
++		misc_deregister(&priv->miscdev);
++
++	cancel_delayed_work_sync(&priv->lease_work);
++
++	mutex_lock(&priv->lock);
++	if (priv->state == ZX132_FPGA_READY)
++		(void)zx132_fpga_force_laser_off_locked(priv, NULL);
++	priv->state = ZX132_FPGA_UNINITIALIZED;
++	zx132_fpga_hold_reset_locked(priv);
++	mutex_unlock(&priv->lock);
++
++	if (priv->loader)
++		put_device(&priv->loader->spi->dev);
++}
++
++static const struct of_device_id zx132_fpga_loader_of_match[] = {
++	{ .compatible = "zte,zx279132-fpga-loader" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx132_fpga_loader_of_match);
++
++static const struct spi_device_id zx132_fpga_loader_ids[] = {
++	{ "zx279132-fpga-loader", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, zx132_fpga_loader_ids);
++
++static struct spi_driver zx132_fpga_loader_driver = {
++	.driver = {
++		.name = "zx279132-fpga-loader",
++		.of_match_table = zx132_fpga_loader_of_match,
++	},
++	.id_table = zx132_fpga_loader_ids,
++	.probe = zx132_fpga_loader_probe,
++	.remove = zx132_fpga_loader_remove,
++};
++
++static const struct of_device_id zx132_fpga_olt_of_match[] = {
++	{ .compatible = "zte,zx279132-fpga-olt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, zx132_fpga_olt_of_match);
++
++static const struct spi_device_id zx132_fpga_olt_ids[] = {
++	{ "zx279132-fpga-olt", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, zx132_fpga_olt_ids);
++
++static struct spi_driver zx132_fpga_olt_driver = {
++	.driver = {
++		.name = "zx279132-fpga-olt",
++		.of_match_table = zx132_fpga_olt_of_match,
++	},
++	.id_table = zx132_fpga_olt_ids,
++	.probe = zx132_fpga_olt_probe,
++	.remove = zx132_fpga_olt_remove,
++};
++
++static int __init zx132_fpga_module_init(void)
++{
++	int ret;
++
++	ret = spi_register_driver(&zx132_fpga_loader_driver);
++	if (ret)
++		return ret;
++
++	ret = spi_register_driver(&zx132_fpga_olt_driver);
++	if (ret)
++		spi_unregister_driver(&zx132_fpga_loader_driver);
++	return ret;
++}
++module_init(zx132_fpga_module_init);
++
++static void __exit zx132_fpga_module_exit(void)
++{
++	spi_unregister_driver(&zx132_fpga_olt_driver);
++	spi_unregister_driver(&zx132_fpga_loader_driver);
++}
++module_exit(zx132_fpga_module_exit);
++
++MODULE_DESCRIPTION("ZTE ZX279132 FTTR SRAM FPGA loader and OEM FPP15 OLT driver");
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("ZWRT Maintainers");
