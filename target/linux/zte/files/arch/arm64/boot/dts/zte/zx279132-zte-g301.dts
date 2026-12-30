@@ -103,6 +103,8 @@
 	 */
 	leds {
 		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&lanled_gpio_pins>;
 
 		led-power {
 			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;
@@ -399,4 +401,16 @@
 	port@1 { label = "lan2"; };
 	port@2 { label = "lan3"; };
 	port@3 { label = "lan4"; };
+};
+
+/*
+ * LAN2..4 LEDs (gpio4.5..7) only obey GPIO output when pinctrl+0x10 bits
+ * 10..13 (p4-8..p4-11) are switched to gpio function.
+ * Same requirement as HX5-FM1Pro.
+ */
+&pinctrl {
+	lanled_gpio_pins: lanled-gpio-pins {
+		function = "gpio";
+		pins = "p4-8", "p4-9", "p4-10", "p4-11";
+	};
 };
