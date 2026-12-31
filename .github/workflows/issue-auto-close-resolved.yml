@@ -23,7 +23,7 @@ jobs:
     steps:
       - name: Clear awaiting-feedback on follow-up user comment
         if: github.event_name == 'issue_comment'
-        uses: actions/github-script@v8
+        uses: actions/github-script@v7
         with:
           script: |
             const issue = context.payload.issue;
@@ -54,7 +54,7 @@ jobs:
 
       - name: Auto-close awaiting-feedback issues after 24 hours
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        uses: actions/github-script@v8
+        uses: actions/github-script@v7
         with:
           script: |
             const ONE_DAY_MS = 24 * 60 * 60 * 1000;
