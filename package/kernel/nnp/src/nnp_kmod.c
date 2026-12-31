@@ -65,6 +65,7 @@
 #include "nnp_kmod.h"
 #include "nnp_ext_internal.h"
 
+static struct platform_driver nnp_platform_driver;
 static void nnp_kmod_seed_tnl_rss_locked(struct nnp_kmod_priv *vpriv);
 static void nnp_fttr_learn_rx(struct nnp_kmod_priv *vpriv, const u8 *smac,
 			      u16 vid12, u16 gem16);
@@ -785,7 +786,20 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 								      (m3 & 0x3fU) != 0U))
 									eff_port = 0U;
 								rx_dev = NULL;
-								if (len >= ETH_HLEN &&
+								if (priv->has_lan_conduit &&
+								    eff_port == NNP_LAN_CONDUIT_HW_PORT) {
+									struct net_device *ldev =
+										READ_ONCE(priv->lan_ndev);
+
+									if (!ldev ||
+									    !READ_ONCE(priv->lan_dsa_active) ||
+									    !netif_running(ldev)) {
+										gs->runt_drops++;
+										goto repost_rx_buf;
+									}
+									rx_dev = ldev;
+								}
+								if (!rx_dev && len >= ETH_HLEN &&
 								    ((eff_port >= 16U &&
 								      eff_port <= 47U) ||
 								     (eff_port >= 49U &&
@@ -1261,6 +1275,444 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
 	spin_unlock_bh(&priv->tx_lock);
 	return NETDEV_TX_OK;
+}
+
+static netdev_tx_t nnp_lan_xmit_one_linear(struct nnp_priv *priv,
+					   struct sk_buff *skb,
+					   struct net_device *ndev)
+{
+	struct nnp_kmod_priv *vpriv = nnp_from_base(priv);
+	struct zx279133_lan_netdev_priv *lpriv = netdev_priv(ndev);
+	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
+	struct nnp_idm_desc *desc;
+	dma_addr_t dma;
+	u32 addr0_le = 0U, body_le[7];
+	u16 prod;
+	int st_err;
+
+	if (unlikely(!priv->hw_ready || !READ_ONCE(priv->lan_datapath_ready))) {
+		atomic64_inc(&lpriv->stats.tx_dropped);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	if (skb_linearize(skb)) {
+		atomic64_inc(&lpriv->stats.tx_dropped);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		if (skb_checksum_help(skb)) {
+			atomic64_inc(&lpriv->stats.tx_dropped);
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+		priv->tx_sw_csum_fallback++;
+	}
+	if (skb->len < ETH_ZLEN) {
+		if (skb_put_padto(skb, ETH_ZLEN)) {
+			atomic64_inc(&lpriv->stats.tx_dropped);
+			return NETDEV_TX_OK;
+		}
+	}
+	dma = dma_map_single(priv->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(priv->dev, dma)) {
+		atomic64_inc(&lpriv->stats.tx_dropped);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	spin_lock_bh(&priv->tx_lock);
+	if (priv->tx_pending >= 16U)
+		nnp_tx_reclaim_locked(priv);
+	if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+		nnp_tx_reclaim_locked(priv);
+		if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+			spin_unlock_bh(&priv->tx_lock);
+			dma_unmap_single(priv->dev, dma, skb->len,
+					 DMA_TO_DEVICE);
+			return NETDEV_TX_BUSY;
+		}
+	}
+
+	st_err = nnp_idm_stage_tx_desc_csum(
+		(u64)dma, (u16)skb->len, NNP_LAN_CONDUIT_HW_PORT,
+		false, 0x08000000U, false, 0U, 0U,
+		&addr0_le, body_le);
+	if (unlikely(st_err != 0)) {
+		spin_unlock_bh(&priv->tx_lock);
+		dma_unmap_single(priv->dev, dma, skb->len, DMA_TO_DEVICE);
+		atomic64_inc(&lpriv->stats.tx_errors);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	prod = priv->tx_prod;
+	desc = &priv->tx_descs[NNP_IDM_CPU_TX_QUEUE * NNP_IDM_TX_DEPTH + prod];
+	WRITE_ONCE(desc->address, 0);
+	WRITE_ONCE(desc->length_flags, (__force __le32)body_le[0]);
+	memcpy(desc->metadata, &body_le[1], sizeof(desc->metadata));
+	dma_wmb();
+	WRITE_ONCE(desc->address, (__force __le32)addr0_le);
+
+	priv->tx_slots[prod].skb = skb;
+	priv->tx_slots[prod].dma = dma;
+	priv->tx_slots[prod].len = skb->len;
+	priv->tx_prod = (prod + 1U) & (NNP_IDM_TX_DEPTH - 1U);
+	priv->tx_pending++;
+	priv->tx_xmit_calls++;
+	priv->tx_packets_ok++;
+	if (vpriv->v2_drv)
+		vpriv->v2_drv->netdev.tx_packets++;
+
+	if (ndev->tstats)
+		dev_sw_netstats_tx_add(ndev, 1, skb->len);
+	dma_wmb();
+	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+	spin_unlock_bh(&priv->tx_lock);
+	return NETDEV_TX_OK;
+}
+
+static int nnp_lan_get_rxfh(struct zx279133_lan_service *service,
+			    struct ethtool_rxfh_param *rxfh)
+{
+	return -EOPNOTSUPP;
+}
+
+static int nnp_lan_set_rxfh(struct zx279133_lan_service *service,
+			    struct ethtool_rxfh_param *rxfh,
+			    struct netlink_ext_ack *extack)
+{
+	return -EOPNOTSUPP;
+}
+
+static int nnp_lan_get_rxfh_fields(struct zx279133_lan_service *service,
+				   struct ethtool_rxfh_fields *fields)
+{
+	return -EOPNOTSUPP;
+}
+
+static u32 nnp_lan_nppt_read(struct zx279133_lan_service *service, u32 offset)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	return readl(priv->nppt_base + offset);
+}
+
+static void nnp_lan_nppt_write(struct zx279133_lan_service *service,
+			       u32 offset, u32 value)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	writel(value, priv->nppt_base + offset);
+}
+
+static void nnp_lan_xmac_lock(struct zx279133_lan_service *service)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	mutex_lock(&priv->xmac_lock);
+}
+
+static void nnp_lan_xmac_unlock(struct zx279133_lan_service *service)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	mutex_unlock(&priv->xmac_lock);
+}
+
+static int nnp_lan_datapath_get(struct zx279133_lan_service *service)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	if (!priv->hw_ready)
+		return -EPROBE_DEFER;
+	atomic_inc(&priv->lan_datapath_refs);
+	return 0;
+}
+
+static void nnp_lan_datapath_set_ready(struct zx279133_lan_service *service,
+				       bool ready)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+	struct net_device *ldev;
+
+	WRITE_ONCE(priv->lan_datapath_ready, ready);
+	rcu_read_lock();
+	ldev = READ_ONCE(priv->lan_ndev);
+	if (ldev) {
+		if (ready)
+			netif_carrier_on(ldev);
+		else
+			netif_carrier_off(ldev);
+	}
+	rcu_read_unlock();
+}
+
+static int nnp_lan_datapath_quiesce(struct zx279133_lan_service *service)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	WRITE_ONCE(priv->lan_datapath_ready, false);
+	WRITE_ONCE(priv->lan_dsa_active, false);
+	synchronize_net();
+	return 0;
+}
+
+static void nnp_lan_datapath_put(struct zx279133_lan_service *service)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	if (atomic_dec_and_test(&priv->lan_datapath_refs))
+		WRITE_ONCE(priv->lan_datapath_ready, false);
+}
+
+static void nnp_lan_set_dsa_active(struct zx279133_lan_service *service,
+				   bool active)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	WRITE_ONCE(priv->lan_dsa_active, active);
+}
+
+static int nnp_lan_netdev_setup(struct zx279133_lan_service *service,
+				struct net_device *ndev)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	if (READ_ONCE(priv->lan_ndev))
+		return -EBUSY;
+	ndev->min_mtu = ETH_MIN_MTU;
+	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU + VLAN_HLEN;
+	ndev->hw_features |= NETIF_F_RXCSUM | NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_RXCSUM | NETIF_F_HW_TC;
+	ndev->features &= ~NETIF_F_HW_VLAN_CTAG_FILTER;
+	if (priv->primary_ndev &&
+	    is_valid_ether_addr(priv->primary_ndev->dev_addr))
+		eth_hw_addr_set(ndev, priv->primary_ndev->dev_addr);
+	else
+		eth_hw_addr_random(ndev);
+	if (!READ_ONCE(priv->lan_datapath_ready))
+		netif_carrier_off(ndev);
+	WRITE_ONCE(priv->lan_ndev, ndev);
+	return 0;
+}
+
+static void nnp_lan_netdev_teardown(struct zx279133_lan_service *service,
+				    struct net_device *ndev)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	if (READ_ONCE(priv->lan_ndev) == ndev) {
+		WRITE_ONCE(priv->lan_dsa_active, false);
+		WRITE_ONCE(priv->lan_ndev, NULL);
+		synchronize_net();
+	}
+}
+
+static int nnp_lan_netdev_open(struct zx279133_lan_service *service,
+			       struct net_device *ndev)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	if (READ_ONCE(priv->lan_datapath_ready))
+		netif_carrier_on(ndev);
+	else
+		netif_carrier_off(ndev);
+	netif_tx_start_all_queues(ndev);
+	return 0;
+}
+
+static int nnp_lan_netdev_stop(struct zx279133_lan_service *service,
+			       struct net_device *ndev)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	netif_tx_stop_all_queues(ndev);
+	netif_carrier_off(ndev);
+	nnp_flow_offload_flush_port(priv, NNP_LAN_CONDUIT_HW_PORT);
+	return 0;
+}
+
+static netdev_tx_t nnp_lan_netdev_xmit(struct zx279133_lan_service *service,
+				       struct sk_buff *skb,
+				       struct net_device *ndev)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+	struct zx279133_lan_netdev_priv *lpriv = netdev_priv(ndev);
+	struct sk_buff *segs, *seg, *next;
+
+	if (unlikely(!priv->hw_ready || !READ_ONCE(priv->lan_datapath_ready))) {
+		atomic64_inc(&lpriv->stats.tx_dropped);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	if (unlikely(skb_is_gso(skb))) {
+		segs = skb_gso_segment(skb, ndev->features & ~NETIF_F_GSO_MASK);
+		if (IS_ERR_OR_NULL(segs)) {
+			atomic64_inc(&lpriv->stats.tx_dropped);
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+		dev_consume_skb_any(skb);
+		skb_list_walk_safe(segs, seg, next) {
+			skb_mark_not_on_list(seg);
+			if (unlikely(nnp_lan_xmit_one_linear(priv, seg, ndev) ==
+				     NETDEV_TX_BUSY)) {
+				atomic64_inc(&lpriv->stats.tx_dropped);
+				dev_kfree_skb_any(seg);
+				while (next) {
+					seg = next;
+					next = next->next;
+					skb_mark_not_on_list(seg);
+					atomic64_inc(&lpriv->stats.tx_dropped);
+					dev_kfree_skb_any(seg);
+				}
+				break;
+			}
+		}
+		return NETDEV_TX_OK;
+	}
+	return nnp_lan_xmit_one_linear(priv, skb, ndev);
+}
+
+static void nnp_lan_netdev_tx_timeout(struct zx279133_lan_service *service,
+				      struct net_device *ndev,
+				      unsigned int txqueue)
+{
+	netdev_warn(ndev, "LAN conduit TX timeout on queue %u\n", txqueue);
+	netif_tx_wake_all_queues(ndev);
+}
+
+static void nnp_lan_netdev_get_stats64(struct zx279133_lan_service *service,
+				       struct net_device *ndev,
+				       struct rtnl_link_stats64 *stats)
+{
+	struct zx279133_lan_netdev_priv *lpriv = netdev_priv(ndev);
+
+	zx279133_fill_netdev_stats64(ndev, &lpriv->stats, stats);
+}
+
+static int nnp_lan_netdev_change_mtu(struct zx279133_lan_service *service,
+				     struct net_device *ndev, int new_mtu)
+{
+	if (new_mtu < (int)ndev->min_mtu || new_mtu > (int)ndev->max_mtu)
+		return -EINVAL;
+	WRITE_ONCE(ndev->mtu, new_mtu);
+	return 0;
+}
+
+static int nnp_lan_netdev_setup_tc(struct zx279133_lan_service *service,
+				   struct net_device *ndev,
+				   enum tc_setup_type type, void *type_data)
+{
+	struct nnp_priv *priv = container_of(service, struct nnp_priv,
+					     lan_service);
+
+	/*
+	 * Only TC_SETUP_FT is forwarded here: lan-cpu0 uses
+	 * zx279133_lan_netdev_priv, not nnp_netdev_priv, so TC_SETUP_BLOCK
+	 * must not enter nnp_tc_cls_block_cb().
+	 */
+	if (type != TC_SETUP_FT)
+		return -EOPNOTSUPP;
+	return nnp_flow_offload_setup_ft(priv, type_data);
+}
+
+static const struct zx279133_lan_service_ops nnp_lan_service_ops = {
+	.get_rxfh = nnp_lan_get_rxfh,
+	.set_rxfh = nnp_lan_set_rxfh,
+	.get_rxfh_fields = nnp_lan_get_rxfh_fields,
+	.nppt_read = nnp_lan_nppt_read,
+	.nppt_write = nnp_lan_nppt_write,
+	.xmac_lock = nnp_lan_xmac_lock,
+	.xmac_unlock = nnp_lan_xmac_unlock,
+	.datapath_get = nnp_lan_datapath_get,
+	.datapath_set_ready = nnp_lan_datapath_set_ready,
+	.datapath_quiesce = nnp_lan_datapath_quiesce,
+	.datapath_put = nnp_lan_datapath_put,
+	.set_dsa_active = nnp_lan_set_dsa_active,
+	.netdev_setup = nnp_lan_netdev_setup,
+	.netdev_teardown = nnp_lan_netdev_teardown,
+	.netdev_open = nnp_lan_netdev_open,
+	.netdev_stop = nnp_lan_netdev_stop,
+	.netdev_xmit = nnp_lan_netdev_xmit,
+	.netdev_tx_timeout = nnp_lan_netdev_tx_timeout,
+	.netdev_get_stats64 = nnp_lan_netdev_get_stats64,
+	.netdev_change_mtu = nnp_lan_netdev_change_mtu,
+	.netdev_setup_tc = nnp_lan_netdev_setup_tc,
+};
+
+struct zx279133_lan_service *nnp_get_lan_service(struct device *nppt_dev)
+{
+	struct nnp_priv *priv;
+
+	if (!nppt_dev || nppt_dev->driver != &nnp_platform_driver.driver)
+		return NULL;
+	priv = dev_get_drvdata(nppt_dev);
+	if (!priv || !priv->has_lan_conduit || !priv->lan_service.ops)
+		return NULL;
+	return &priv->lan_service;
+}
+EXPORT_SYMBOL_GPL(nnp_get_lan_service);
+
+static void nnp_depopulate_lan_children(struct nnp_priv *priv)
+{
+	while (priv && priv->lan_child_count > 0U) {
+		struct platform_device *pdev =
+			priv->lan_child_pdevs[--priv->lan_child_count];
+
+		priv->lan_child_pdevs[priv->lan_child_count] = NULL;
+		if (pdev)
+			of_platform_device_destroy(&pdev->dev, NULL);
+	}
+}
+
+static int nnp_populate_lan_children(struct nnp_priv *priv)
+{
+	struct device_node *child;
+
+	if (!priv || !priv->has_lan_conduit || !priv->dev)
+		return 0;
+
+	for_each_available_child_of_node(priv->dev->of_node, child) {
+		struct platform_device *pdev;
+
+		if (!of_device_is_compatible(child,
+					     "zte,zx279133-lan-conduit") &&
+		    !of_device_is_compatible(child, "zte,zx279133-rtl8372n"))
+			continue;
+		if (priv->lan_child_count >= ARRAY_SIZE(priv->lan_child_pdevs)) {
+			of_node_put(child);
+			break;
+		}
+		pdev = of_find_device_by_node(child);
+		if (pdev) {
+			put_device(&pdev->dev);
+			continue;
+		}
+		pdev = of_platform_device_create(child, NULL, priv->dev);
+		if (!pdev) {
+			of_node_put(child);
+			nnp_depopulate_lan_children(priv);
+			return -ENOMEM;
+		}
+		priv->lan_child_pdevs[priv->lan_child_count++] = pdev;
+	}
+	return 0;
 }
 
 netdev_tx_t nnp_netdev_xmit(struct sk_buff *skb, struct net_device *ndev)
@@ -2829,6 +3281,8 @@ static int nnp_finalize_spa_and_omci_locked(struct nnp_kmod_priv *vpriv)
 		bool en = (idx <= 5U) ?
 			  (priv->multi_port_mode ||
 			   idx == priv->primary_hw_port ||
+			   (priv->has_lan_conduit &&
+			    idx == NNP_LAN_CONDUIT_HW_PORT) ||
 			   (priv->companion_port && idx == comp_port)) :
 			  (priv->has_pon_port || idx == priv->primary_hw_port ||
 			   (priv->companion_port && idx == comp_port));
@@ -3630,12 +4084,7 @@ static int nnp_register_tap_netdev(struct nnp_priv *priv)
 		return -ENOMEM;
 	SET_NETDEV_DEV(tap, priv->dev);
 	strscpy(tap->name, "nnp-tap0", IFNAMSIZ);
-	tap->tstats = devm_netdev_alloc_pcpu_stats(priv->dev,
-						   struct pcpu_sw_netstats);
-	if (!tap->tstats) {
-		free_netdev(tap);
-		return -ENOMEM;
-	}
+	tap->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	eth_hw_addr_random(tap);
 	tap->flags |= IFF_NOARP;
 	tap->netdev_ops = &nnp_tap_netdev_ops;
@@ -3687,14 +4136,7 @@ static int nnp_register_ge_ports(struct nnp_priv *priv)
 		if (!of_property_read_string(port_np, "label", &label) &&
 		    label && label[0] && dev_valid_name(label))
 			strscpy(ndev->name, label, IFNAMSIZ);
-		ndev->tstats = devm_netdev_alloc_pcpu_stats(
-			priv->dev, struct pcpu_sw_netstats);
-		if (!ndev->tstats) {
-			free_netdev(ndev);
-			of_node_put(port_np);
-			of_node_put(ge_np);
-			return -ENOMEM;
-		}
+		ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 		eth_hw_addr_random(ndev);
 		ndev->netdev_ops = &nnp_netdev_ops;
 		ndev->ethtool_ops = &nnp_ethtool_ops;
@@ -3734,12 +4176,14 @@ static void nnp_unregister_ge_ports(struct nnp_priv *priv)
 
 	for (i = priv->ge_port_count; i > 0U; --i) {
 		struct nnp_ge_subport *gp = &priv->ge_ports[i - 1U];
+		struct net_device *ndev = gp->ndev;
 
-		if (gp->active && gp->ndev) {
-			unregister_netdev(gp->ndev);
-			free_netdev(gp->ndev);
+		gp->active = false;
+		if (ndev) {
+			unregister_netdev(ndev);
 			gp->ndev = NULL;
-			gp->active = false;
+			gp->phydev = NULL;
+			free_netdev(ndev);
 		}
 		of_node_put(gp->phy_np);
 		gp->phy_np = NULL;
@@ -3761,12 +4205,7 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
 		return ERR_PTR(-ENOMEM);
 	SET_NETDEV_DEV(ndev, priv->dev);
 	strscpy(ndev->name, name, IFNAMSIZ);
-	ndev->tstats = devm_netdev_alloc_pcpu_stats(priv->dev,
-						    struct pcpu_sw_netstats);
-	if (!ndev->tstats) {
-		free_netdev(ndev);
-		return ERR_PTR(-ENOMEM);
-	}
+	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	if (copy_primary_mac && priv->primary_ndev)
 		eth_hw_addr_set(ndev, priv->primary_ndev->dev_addr);
 	else
@@ -5398,10 +5837,19 @@ static int nnp_map_pon_hw_if_available(struct nnp_kmod_priv *vpriv)
 						       "zte,zx279133-pon";
 	struct device_node *np = of_find_compatible_node(NULL, NULL, compat);
 
-	if (!np)
+	if (!np) {
+		if (vpriv->base.is_zx279132)
+			vpriv->topcrm_base = devm_ioremap(vpriv->base.dev,
+							  NNP_PON_TOPCRM_PHYS,
+							  NNP_PON_TOPCRM_SIZE);
 		return 0;
+	}
 	if (!of_device_is_available(np)) {
 		of_node_put(np);
+		if (vpriv->base.is_zx279132)
+			vpriv->topcrm_base = devm_ioremap(vpriv->base.dev,
+							  NNP_PON_TOPCRM_PHYS,
+							  NNP_PON_TOPCRM_SIZE);
 		return 0;
 	}
 	of_node_put(np);
@@ -6968,7 +7416,7 @@ static int nnp_netdev_event(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
-static u64 nnp_live_plcr_clk_hz(const struct nnp_priv *priv)
+static u64 nnp_live_plcr_clk_hz(struct nnp_priv *priv)
 {
 	unsigned long vco = zx279133_p1376_rate_get();
 	unsigned long stock_vco = zx279133_p1376_stock_rate_get();
@@ -6976,15 +7424,37 @@ static u64 nnp_live_plcr_clk_hz(const struct nnp_priv *priv)
 	if (!priv)
 		return NNP_PLCR_CLK_HZ;
 	if (priv->is_zx279132) {
+		struct nnp_kmod_priv *vpriv = nnp_from_base(priv);
+		u32 pc_mux = 3U;
+
 		/*
-		 * ZX279132 SE PLCR ticks on pll_2458m / 5 (491.52 MHz on G7615,
-		 * 471.86 MHz on G100, up to 640 MHz at 1.6 GHz OC; #616).
-		 * Guard against the !CONFIG_COMMON_CLK_ZX279133 stub returning
-		 * ZX279133_P1376_STOCK_HZ (1.376 GHz).
+		 * ZX279132 SE PLCR ticks on pon_core_clk / 2:
+		 *   pc_mux=3 -> pll_lsp/2 (1000 MHz) -> 500 MHz (stock)
+		 *   pc_mux=2 -> pll_2458m/2 (vco/2)  -> vco/4 (589.8..800 MHz OC)
+		 *   pc_mux=0 -> 1100 MHz             -> 550 MHz
+		 *   pc_mux=1 -> 125 MHz              -> 62.5 MHz
 		 */
-		if (!vco || !stock_vco || stock_vco == ZX279133_P1376_STOCK_HZ)
+		if (vpriv->topcrm_base)
+			pc_mux = (readl(vpriv->topcrm_base + 0x0cU) >> 4) & 3U;
+		else if (vco && stock_vco &&
+			 stock_vco != ZX279133_P1376_STOCK_HZ &&
+			 vco != stock_vco)
+			pc_mux = 2U;
+
+		switch (pc_mux) {
+		case 0U:
+			return 550000000ULL;
+		case 1U:
+			return 62500000ULL;
+		case 2U:
+			if (!vco || !stock_vco ||
+			    stock_vco == ZX279133_P1376_STOCK_HZ)
+				return 614400000ULL;
+			return (u64)(vco / 4UL);
+		case 3U:
+		default:
 			return NNP_PLCR_CLK_HZ_132;
-		return (u64)(vco / 5UL);
+		}
 	}
 	if (!vco || !stock_vco || vco == stock_vco)
 		return NNP_PLCR_CLK_HZ;
@@ -7022,6 +7492,7 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	const char *def_fw;
 	const char *label = NULL;
 	u32 prop_hw_port = 5U, prop_xmac = 0U, i;
+	bool primary_registered = false;
 	int ret;
 
 	vpriv = devm_kzalloc(dev, sizeof(*vpriv), GFP_KERNEL);
@@ -7061,6 +7532,19 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	if (child_np && of_device_is_available(child_np))
 		priv->has_pon_port = true;
 	of_node_put(child_np);
+
+	for_each_available_child_of_node(dev->of_node, child_np) {
+		if (of_device_is_compatible(child_np,
+					    "zte,zx279133-lan-conduit")) {
+			priv->has_lan_conduit = true;
+			of_node_put(child_np);
+			break;
+		}
+	}
+	if (priv->has_lan_conduit) {
+		atomic_set(&priv->lan_datapath_refs, 0);
+		priv->lan_service.ops = &nnp_lan_service_ops;
+	}
 
 	if (of_property_present(dev->of_node, "zte,companion-pcs-handle")) {
 		u32 cx = 0U, cp = 5U;
@@ -7279,12 +7763,7 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	if (!of_property_read_string(dev->of_node, "label", &label) &&
 	    label && label[0] && dev_valid_name(label))
 		strscpy(ndev->name, label, IFNAMSIZ);
-	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev,
-						    struct pcpu_sw_netstats);
-	if (!ndev->tstats) {
-		ret = -ENOMEM;
-		goto err_free_ndev;
-	}
+	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	if (of_get_ethdev_address(dev->of_node, ndev))
 		eth_hw_addr_random(ndev);
 	ndev->netdev_ops = &nnp_netdev_ops;
@@ -7380,16 +7859,6 @@ static int nnp_plat_probe(struct platform_device *pdev)
 				(num_online_cpus() > 1 ? 1 : 0),
 				dev_to_node(dev))));
 	}
-	{
-		unsigned long irq_flags;
-
-		spin_lock_irqsave(&priv->irq_lock, irq_flags);
-		priv->idm_int_mask &= ~NNP_IDM_RX_IRQ_MASK;
-		writel(priv->idm_int_mask,
-		       priv->nppt_base + NNP_IDM_BASE + 0x0040U);
-		spin_unlock_irqrestore(&priv->irq_lock, irq_flags);
-	}
-
 	/* FG-092: Initialize `v2_ft` BEFORE `register_netdev`! */
 	ret = nnp_flow_offload_init(vpriv, hw_flow_offload);
 	if (ret)
@@ -7398,6 +7867,7 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	ret = register_netdev(ndev);
 	if (ret)
 		goto err_idm_irq;
+	primary_registered = true;
 	if (priv->combo_capable) {
 		if (sysfs_create_group(&ndev->dev.kobj,
 				       &nnp_combo_attr_group) == 0)
@@ -7421,9 +7891,25 @@ static int nnp_plat_probe(struct platform_device *pdev)
 		dev_err(dev, "nnp_pon_populate_child failed: %d\n", ret);
 		goto err_unreg_primary;
 	}
+	ret = nnp_populate_lan_children(priv);
+	if (ret) {
+		dev_err(dev, "nnp_populate_lan_children failed: %d\n", ret);
+		goto err_unreg_primary;
+	}
 	ret = nnp_register_tap_netdev(priv);
 	if (ret)
 		dev_warn(dev, "nnp-tap0 mirror netdev skipped: %d\n", ret);
+
+	/* Unmask IDM RX IRQs only after all netdevs have allocated `tstats`. */
+	{
+		unsigned long irq_flags;
+
+		spin_lock_irqsave(&priv->irq_lock, irq_flags);
+		priv->idm_int_mask &= ~NNP_IDM_RX_IRQ_MASK;
+		writel(priv->idm_int_mask,
+		       priv->nppt_base + NNP_IDM_BASE + 0x0040U);
+		spin_unlock_irqrestore(&priv->irq_lock, irq_flags);
+	}
 
 	spin_lock_init(&vpriv->fttr_fdb_lock);
 	vpriv->fttr_hairpin_en = true;
@@ -7515,13 +8001,7 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	return 0;
 
 err_unreg_primary:
-	nnp_unregister_companion_ports(priv);
-	nnp_unregister_ge_ports(priv);
-	if (priv->combo_sysfs_created) {
-		sysfs_remove_group(&ndev->dev.kobj, &nnp_combo_attr_group);
-		priv->combo_sysfs_created = false;
-	}
-	unregister_netdev(ndev);
+	/* Stop IDM IRQs and NAPI before unregister_netdev frees `tstats`. */
 err_idm_irq:
 	writel(0x07ffffffU, priv->nppt_base + NNP_IDM_BASE + 0x0040U);
 	if (vpriv->idm_irq > 0) {
@@ -7552,6 +8032,18 @@ err_napi:
 	}
 	napi_disable(&priv->napi);
 	netif_napi_del(&priv->napi);
+	if (primary_registered) {
+		nnp_depopulate_lan_children(priv);
+		nnp_pon_depopulate_child(priv);
+		nnp_unregister_companion_ports(priv);
+		nnp_unregister_ge_ports(priv);
+		if (priv->combo_sysfs_created) {
+			sysfs_remove_group(&ndev->dev.kobj,
+					   &nnp_combo_attr_group);
+			priv->combo_sysfs_created = false;
+		}
+		unregister_netdev(ndev);
+	}
 	nnp_comp_xmac_remove_cleanup(priv);
 	nnp_xmac_remove_cleanup(priv);
 err_free_ndev:
@@ -7648,19 +8140,7 @@ static void nnp_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(priv->dbg_dir);
 	priv->dbg_dir = NULL;
 #endif
-	if (tap)
-		unregister_netdev(tap);
-	nnp_pon_depopulate_child(priv);
-	nnp_unregister_companion_ports(priv);
-	nnp_unregister_ge_ports(priv);
-	if (priv->combo_sysfs_created && priv->primary_ndev) {
-		sysfs_remove_group(&priv->primary_ndev->dev.kobj,
-				   &nnp_combo_attr_group);
-		priv->combo_sysfs_created = false;
-	}
-	if (priv->primary_ndev)
-		unregister_netdev(priv->primary_ndev);
-
+	/* Stop IDM IRQs and NAPI before unregister_netdev frees `tstats`. */
 	writel(0x07ffffffU, priv->nppt_base + NNP_IDM_BASE + 0x0040U);
 	if (vpriv->idm_irq > 0) {
 		irq_update_affinity_hint(vpriv->idm_irq, NULL);
@@ -7687,6 +8167,20 @@ static void nnp_remove(struct platform_device *pdev)
 	}
 	napi_disable(&priv->napi);
 	netif_napi_del(&priv->napi);
+
+	if (tap)
+		unregister_netdev(tap);
+	nnp_depopulate_lan_children(priv);
+	nnp_pon_depopulate_child(priv);
+	nnp_unregister_companion_ports(priv);
+	nnp_unregister_ge_ports(priv);
+	if (priv->combo_sysfs_created && priv->primary_ndev) {
+		sysfs_remove_group(&priv->primary_ndev->dev.kobj,
+				   &nnp_combo_attr_group);
+		priv->combo_sysfs_created = false;
+	}
+	if (priv->primary_ndev)
+		unregister_netdev(priv->primary_ndev);
 
 	mutex_lock(&priv->datapath_lock);
 	nnp_drv_shutdown(vpriv->v2_drv);

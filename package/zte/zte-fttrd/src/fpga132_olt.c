@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * ZTE ZX279132 Downstream FTTR External SRAM FPGA OLT Hardware Abstraction Layer
- * (G7615 V1, G7615A, CMDC/ZTE HX5-FM1Pro, G100)
+ * (G7615 V1, G7615A, CMDC/ZTE HX5-FM1Pro, G100, G301)
  *
- * Written directly against the OEM G7615/G100 FPGA software stack:
- *  - fpga_download.ko + peripheral.ko + bspdriver.ko + libminiolt.so
- *    (16-byte struct fpga132_kreq, 7-byte read 0x35 & 7-byte write 0x36 with
- *    trailing latch clock byte, plus _IOWR('z', 0x37, uint32_t) laser lease)
- *  - xpondrvARM32.bin g_fpp_reg_info (15-bit word space 0x0000..0x4eff,
- *    Get_Chip_Name() == 2 native 1.244G CDR receiver, Mod 3 0x0807 gii_cfg=0x3
- *    2.5G GMII bridge enable, Mod 1 0x0102..0x0106 ETH_WRAP, Mod 4 0x2005..0x2313
- *    URSM, Mod 5 0x4030..0x4eff GREG/GURX/GDTX/TDMDBA).
+ * Interacts with the open-source ZX279132 FPGA peripheral char/sysfs ABI
+ * (package/kernel/g7615-fttr):
+ *  - 16-byte struct fpga132_kreq, 7-byte read (0x35) & 7-byte write (0x36) with
+ *    trailing latch clock byte, plus _IOWR('z', 0x37, uint32_t) laser lease
+ *  - 15-bit FPGA word register space (0x0000..0x4eff): native 1.244G CDR
+ *    receiver, Mod 3 0x0807 gii_cfg=0x3 2.5G GMII bridge enable, Mod 1
+ *    0x0102..0x0106 ETH_WRAP, Mod 4 0x2005..0x2313 URSM, Mod 5 0x4030..0x4eff
+ *    GREG/GURX/GDTX/TDMDBA.
  *
  * Zero ZX279201 (zx201_olt.c) ASIC code or 25-bit <<7 SPI framing is used here.
  */
@@ -182,7 +182,7 @@ int fpga132_reg_write(struct fttr_ctx *ctx, uint32_t reg, uint32_t val)
 	req.frame[0] = (uint8_t)(0x80U | ((reg >> 8) & 0x7fU));
 	req.frame[1] = (uint8_t)(reg & 0xffU);
 	put_be32(&req.frame[2], val);
-	req.frame[6] = 0x00U; /* Mandatory OEM 7th trailing latch clock byte */
+	req.frame[6] = 0x00U; /* Mandatory 7th trailing SPI latch clock byte */
 	return ioctl(ctx->periph_fd, FPGA132_IOC_WRITE, &req) < 0 ? -errno : 0;
 }
 
@@ -1230,9 +1230,9 @@ int fpga132_dba_test_block(struct fttr_ctx *ctx)
 }
 
 /*
- * OEM xpondrvARM32.bin (Get_Chip_Name() == 2) initialization sequence.
- * Enters quiet STANDBY (returning 0 with hw_ready=false) if the user has not
- * yet loaded an FPGA bitstream into /lib/firmware/zte/.
+ * ZX279132 external FPGA OLT (native 1.244G CDR receiver) initialization
+ * sequence. Enters quiet STANDBY (returning 0 with hw_ready=false) if the user
+ * has not yet loaded an FPGA bitstream into /lib/firmware/zte/.
  */
 int fpga132_olt_hw_init(struct fttr_ctx *ctx)
 {
@@ -1356,7 +1356,7 @@ int fpga132_olt_hw_init(struct fttr_ctx *ctx)
 	}
 	(void)fpga132_reg_read(ctx, FPGA132_REG_PCS_STATUS_VEC, &pcs_vec);
 
-	/* 4. GREG / DTX / GURX native 1.244G (Get_Chip_Name() == 2) parameters */
+	/* 4. GREG / DTX / GURX native 1.244G receiver parameters */
 	if (fpga132_write_checked(ctx, FPGA132_REG_GIANT_FRAME_EN, 1U, ver1, "giant_frame_en") < 0 ||
 	    fpga132_write_checked(ctx, FPGA132_REG_OPT_CTRL_CFG, 0x08U, ver1, "opt_ctrl_cfg") < 0 ||
 	    fpga132_write_checked(ctx, FPGA132_REG_DTX_PSYNC_CFG, 0xb6ab31e0U, ver1, "psync_cfg") < 0 ||
@@ -2478,7 +2478,7 @@ void fpga132_led_update(struct fttr_ctx *ctx)
 	static int last_val = -1;
 	bool muted = (access("/var/run/zte-leds-muted", F_OK) == 0);
 	bool any_online = false;
-	int want;
+	int want, fd = -1;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (ctx->onus[i].present && ctx->onus[i].online) {
@@ -2491,13 +2491,15 @@ void fpga132_led_update(struct fttr_ctx *ctx)
 		return;
 
 	for (int i = 0; led_paths[i]; i++) {
-		int fd = open(led_paths[i], O_WRONLY | O_CLOEXEC);
-
-		if (fd < 0)
-			continue;
-		if (write(fd, want ? "1" : "0", 1) == 1)
-			last_val = want;
-		close(fd);
-		break;
+		fd = open(led_paths[i], O_WRONLY | O_CLOEXEC);
+		if (fd >= 0)
+			break;
 	}
+	if (fd < 0 && fttr_g301_auto_olt_led())
+		fd = open("/sys/class/leds/:olt/brightness", O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	if (write(fd, want ? "1" : "0", 1) == 1)
+		last_val = want;
+	close(fd);
 }

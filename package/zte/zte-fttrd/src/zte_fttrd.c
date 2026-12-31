@@ -121,12 +121,11 @@ static void fttr_sync_hw_upstream(struct fttr_ctx *ctx, bool force)
 #define FTTR_MC_UC_SYSFS	"/sys/class/net/fttr0/brport/multicast_to_unicast"
 
 /*
- * The stock G1615 bridge learns a multicast group only while its own
- * configuration has a bridged WAN (cspd set_brige_wan_exist() sets the flag
- * sub_handle_report() in its kernel checks). As an FTTR slave it has none: it
- * forwards the report but learns nothing, and br_multicast_ipv4_rcv() then
- * drops every frame to a multicast MAC, except for 224.0.0.x and a few fixed
- * groups. A frame to the client's own MAC passes as plain unicast.
+ * Downstream G1615 FTTR slave bridges only populate multicast forwarding entries
+ * when a bridged WAN is configured locally. In FTTR slave mode without one,
+ * IGMP reports are forwarded upstream without learning the group, so frames
+ * addressed to non-link-local multicast MACs are dropped on ingress while
+ * frames rewritten to the client's unicast MAC pass normally.
  */
 static bool fttr_onu_drops_mcast(const struct fttr_onu *o)
 {
@@ -283,6 +282,38 @@ static bool board_is(const char *name)
 	return !strcmp(buf, name);
 }
 
+/* G301 has function = "olt" without a color. Keep the existing :olt name
+ * and leave any saved LuCI / system LED assignment in control. */
+bool fttr_g301_auto_olt_led(void)
+{
+	struct uci_context *u;
+	struct uci_package *pkg = NULL;
+	struct uci_element *e;
+	bool allow = false;
+
+	if (!board_is("zte,g301"))
+		return false;
+	u = uci_alloc_context();
+	if (!u)
+		return false;
+	if (uci_load(u, "system", &pkg) != UCI_OK)
+		goto out;
+	uci_foreach_element(&pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *name;
+
+		if (strcmp(s->type, "led"))
+			continue;
+		name = uci_lookup_option_string(u, s, "sysfs");
+		if (name && !strcmp(name, ":olt"))
+			goto out;
+	}
+	allow = true;
+out:
+	uci_free_context(u);
+	return allow;
+}
+
 static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();
@@ -303,7 +334,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->native_auto = board_is("zte,g7615av5") ? FTTR_NATIVE_STOCK :
 			   board_is("zte,g7615v2") ? FTTR_NATIVE_G7615V2 :
 			   FTTR_NATIVE_LEGACY;
-	/* static DBA by default until live-verified; 0 = stock value (zte_fttr.config, rpcd and LuCI agree) */
+	/* static DBA by default until live-verified; 0 = default value (zte_fttr.config, rpcd and LuCI agree) */
 	ctx->cfg.dba_mode = FTTR_DBA_STATIC;
 	ctx->cfg.guaranteed_mbps = 0;
 	ctx->cfg.max_mbps = 0;
@@ -335,7 +366,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 						!strcmp(v, "1") ? FTTR_MC_UC_ON :
 						!strcmp(v, "0") ? FTTR_MC_UC_OFF :
 								  FTTR_MC_UC_AUTO;
-				/* Stock names; its Verify allows limit <= 16 and
+				/* UCI drift control bounds: limit <= 16 and
 				 * interval >= 100 ms. The step is limit / 2, so >= 2.
 				 */
 				if ((v = uci_lookup_option_string(u, s, "drift_control")))
@@ -454,7 +485,7 @@ static void fttr_status_dba(struct blob_buf *b)
 	blobmsg_add_string(b, "dba_fallback_reason",
 			   g_ctx.dba_hw ? "" : zx201_dba_reason_name(g_ctx.dba_reason));
 	t = blobmsg_open_table(b, "dba");
-	/* 0 = stock: assured 200000 B/s, max 1230 Mb/s */
+	/* 0 = default: assured 200000 B/s, max 1230 Mb/s */
 	blobmsg_add_u32(b, "guaranteed_mbps", g_ctx.cfg.guaranteed_mbps);
 	blobmsg_add_u32(b, "max_mbps", g_ctx.cfg.max_mbps);
 	blobmsg_add_u32(b, "fallbacks", g_ctx.dba_fallbacks);
@@ -601,6 +632,35 @@ static int ubus_fttr_onu_stats(struct ubus_context *ctx, struct ubus_object *obj
 	blobmsg_add_u64(&b, "down_gem_frames", stats.down_gem_frames);
 	blobmsg_add_u64(&b, "down_payload_bytes", stats.down_payload_bytes);
 	return ubus_send_reply(ctx, req, b.head);
+}
+
+static void fttr_status_omci_rx(struct blob_buf *b)
+{
+	const struct fttr_omci_rx *rx = &g_ctx.omci_rx;
+	void *t = blobmsg_open_table(b, "omci_rx");
+
+	blobmsg_add_u8(b, "socket_open", g_ctx.omci_sock >= 0);
+	blobmsg_add_u64(b, "socket_errors", rx->socket_errors);
+	blobmsg_add_u64(b, "socket_frames", rx->socket_frames);
+	blobmsg_add_u64(b, "short_frames", rx->short_frames);
+	blobmsg_add_u64(b, "other_tpid", rx->other_tpid);
+	blobmsg_add_u64(b, "bad_format", rx->bad_format);
+	blobmsg_add_u64(b, "non_response", rx->non_response);
+	blobmsg_add_u64(b, "unknown_gem", rx->unknown_gem);
+	blobmsg_add_u64(b, "responses", rx->responses);
+	blobmsg_add_u64(b, "provision_matches", rx->provision_matches);
+	blobmsg_close_table(b, t);
+}
+
+static void fttr_status_omci_tx(struct blob_buf *b)
+{
+	const struct fttr_omci_tx *tx = &g_ctx.omci_tx;
+	void *t = blobmsg_open_table(b, "omci_tx");
+
+	blobmsg_add_u64(b, "provision_attempts", tx->provision_attempts);
+	blobmsg_add_u64(b, "provision_errors", tx->provision_errors);
+	blobmsg_add_u32(b, "last_errno", tx->last_errno);
+	blobmsg_close_table(b, t);
 }
 
 static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
@@ -777,6 +837,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 	blobmsg_close_array(&b, arr);
 	blobmsg_add_u32(&b, "online_count", online_cnt);
+	/* Keep the original prefix for readers with a fixed status buffer. */
+	fttr_status_omci_rx(&b);
+	fttr_status_omci_tx(&b);
 
 	return ubus_send_reply(ctx, req, b.head);
 }
@@ -1051,7 +1114,7 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 		omci_olt_handle_rx(&g_ctx);
 }
 
-/* Stock restarts its one-shot drift timer at the end of every pass */
+/* Restart the one-shot drift timer at the end of every pass */
 static void drift_timer_cb(struct uloop_timeout *t)
 {
 	bool run = g_ctx.cfg.enabled && g_ctx.laser_on &&

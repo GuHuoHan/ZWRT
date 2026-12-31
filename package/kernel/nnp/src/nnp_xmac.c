@@ -520,17 +520,14 @@ static void nnp_xmac_set_pause(struct nnp_priv *priv, bool tx_pause,
 	u32 flow;
 
 	flow = readl(xmac + NNP_XMAC_FLOW_CTRL);
-	if (rx_pause)
-		flow |= NNP_XMAC_TFE;
-	else
-		flow &= ~NNP_XMAC_TFE;
-	flow &= ~NNP_XMAC_PT_MASK;
-	if (tx_pause || rx_pause)
-		flow |= FIELD_PREP(NNP_XMAC_PT_MASK, NNP_XMAC_PAUSE_TIME);
+	flow &= ~(NNP_XMAC_TFE | NNP_XMAC_PT_MASK);
+	if (tx_pause)
+		flow |= NNP_XMAC_TFE |
+			FIELD_PREP(NNP_XMAC_PT_MASK, NNP_XMAC_PAUSE_TIME);
 	writel(flow, xmac + NNP_XMAC_FLOW_CTRL);
 
 	flow = readl(xmac + NNP_XMAC_RX_FLOW);
-	if (tx_pause)
+	if (rx_pause)
 		flow |= NNP_XMAC_RX_FLOW_EN;
 	else
 		flow &= ~NNP_XMAC_RX_FLOW_EN;
@@ -767,6 +764,8 @@ static void nnp_mac_link_down(struct phylink_config *config, unsigned int mode,
 
 	mutex_lock(&priv->xmac_lock);
 	WRITE_ONCE(priv->primary_link_up, false);
+	if (priv->hw_ready)
+		nnp_xmac_set_pause(priv, false, false);
 	nnp_zx279132_sync_xmac1_up_mux(priv);
 	if (!nnp_is_xmac1_10gbaser(priv, interface)) {
 		nnp_xmac_set_enabled(priv, false);
@@ -1013,6 +1012,7 @@ nnp_xmac_create_phylink_for_media(struct nnp_priv *priv,
 	priv->phylink_config.dev = &ndev->dev;
 	priv->phylink_config.type = PHYLINK_NETDEV;
 	priv->phylink_config.mac_capabilities =
+		MAC_SYM_PAUSE | MAC_ASYM_PAUSE |
 		MAC_2500FD | MAC_1000FD | MAC_100 | MAC_10;
 	if (iface == PHY_INTERFACE_MODE_10GBASER) {
 		priv->phylink_config.mac_capabilities |= MAC_10000FD;

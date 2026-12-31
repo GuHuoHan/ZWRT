@@ -4334,11 +4334,7 @@ static int nnp_pon_probe(struct platform_device *pdev)
 		goto err_irq;
 	}
 	SET_NETDEV_DEV(ndev, dev);
-	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev, struct pcpu_sw_netstats);
-	if (!ndev->tstats) {
-		ret = -ENOMEM;
-		goto err_free_ndev;
-	}
+	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	if (of_get_ethdev_address(dev->of_node, ndev)) {
 		if (priv->primary_ndev)
 			eth_hw_addr_set(ndev, priv->primary_ndev->dev_addr);
@@ -4365,7 +4361,6 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	priv->pon_hw_port = pon_hw_port;
 	priv->pon_is_epon = nnp_pon_mode_is_epon(pon->pon_mode);
 	priv->pon_has_vlan_rewrite = false;
-	WRITE_ONCE(priv->pon_ndev, ndev);
 	WRITE_ONCE(priv->pon, pon);
 	platform_set_drvdata(pdev, pon);
 
@@ -4375,10 +4370,13 @@ static int nnp_pon_probe(struct platform_device *pdev)
 		goto err_clear_priv;
 	}
 	netif_carrier_off(ndev);
+	WRITE_ONCE(priv->pon_ndev, ndev);
 
 	ret = nnp_pon_uapi_register(pon);
 	if (ret) {
 		dev_err(dev, "register /dev/zte-pon failed: %d\n", ret);
+		WRITE_ONCE(priv->pon_ndev, NULL);
+		synchronize_net();
 		unregister_netdev(ndev);
 		goto err_clear_priv;
 	}
@@ -4396,7 +4394,6 @@ static int nnp_pon_probe(struct platform_device *pdev)
 err_clear_priv:
 	WRITE_ONCE(priv->pon_ndev, NULL);
 	WRITE_ONCE(priv->pon, NULL);
-err_free_ndev:
 	free_netdev(ndev);
 err_irq:
 	if (pon->pon_irq > 0)
@@ -4414,6 +4411,8 @@ static void nnp_pon_remove(struct platform_device *pdev)
 	priv = pon->core;
 
 	nnp_pon_uapi_unregister(pon);
+	if (priv)
+		WRITE_ONCE(priv->pon_ndev, NULL);
 	if (pon->ndev)
 		unregister_netdev(pon->ndev);
 
@@ -4424,7 +4423,6 @@ static void nnp_pon_remove(struct platform_device *pdev)
 	}
 
 	if (priv) {
-		WRITE_ONCE(priv->pon_ndev, NULL);
 		WRITE_ONCE(priv->pon, NULL);
 		priv->pon_has_vlan_rewrite = false;
 	}

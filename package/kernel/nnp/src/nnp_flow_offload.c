@@ -25,6 +25,9 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <net/arp.h>
+#if IS_BUILTIN(CONFIG_NET_DSA)
+#include <net/dsa.h>
+#endif
 #include <net/flow_offload.h>
 #include <net/ip_tunnels.h>
 #include <net/ndisc.h>
@@ -35,6 +38,10 @@
 
 #include "nnp_kmod.h"
 #include "nnp_ext_internal.h"
+
+#define NNP_RTL8372N_TRANSPORT_VID_BASE	55U
+#define NNP_RTL8372N_USER_PORT_MIN	4U
+#define NNP_RTL8372N_USER_PORT_MAX	7U
 
 static_assert(sizeof(atomic_t) == sizeof(u32),
 	      "atomic_t must match u32 for ARMv8.0 LL/SC counters");
@@ -1939,6 +1946,37 @@ static bool nnp_is_tunnel_or_noarp_dev(const struct net_device *dev)
 	return nnp_ft_is_tunnel_or_noarp_netdev(dev->type, dev->flags, 0U, kind);
 }
 
+static bool nnp_match_single_dsa_lan_svid(const struct nnp_priv *priv,
+					  const struct net_device *dev,
+					  u16 *out_svid)
+{
+#if IS_BUILTIN(CONFIG_NET_DSA)
+	struct net_device *lan_ndev;
+	struct dsa_port *dp;
+
+	if (!priv || !priv->has_lan_conduit || !dev)
+		return false;
+	lan_ndev = READ_ONCE(priv->lan_ndev);
+	if (!lan_ndev || !dsa_user_dev_check(dev))
+		return false;
+	if (dev_get_iflink(dev) != lan_ndev->ifindex)
+		return false;
+	dp = dsa_port_from_netdev((struct net_device *)dev);
+	if (IS_ERR_OR_NULL(dp) ||
+	    dp->index < NNP_RTL8372N_USER_PORT_MIN ||
+	    dp->index > NNP_RTL8372N_USER_PORT_MAX)
+		return false;
+	if (out_svid)
+		*out_svid = (u16)(NNP_RTL8372N_TRANSPORT_VID_BASE + dp->index);
+	return true;
+#else
+	(void)priv;
+	(void)dev;
+	(void)out_svid;
+	return false;
+#endif
+}
+
 static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
 					   const struct net_device *dev,
 					   u8 *out_hw_port)
@@ -1949,6 +1987,10 @@ static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
 		*out_hw_port = priv->primary_hw_port ?
 			       priv->primary_hw_port :
 			       NNP_DEFAULT_PRIMARY_HW_PORT;
+		return 0;
+	}
+	if (nnp_match_single_dsa_lan_svid(priv, dev, NULL)) {
+		*out_hw_port = NNP_LAN_CONDUIT_HW_PORT;
 		return 0;
 	}
 	if (priv->companion_port &&
@@ -2478,6 +2520,48 @@ static bool nnp_dev_is_companion_lan(const struct nnp_priv *priv,
 	return ctx.found;
 }
 
+struct nnp_dsa_svid_walk_ctx {
+	const struct nnp_priv *priv;
+	u16 svid;
+	bool found;
+};
+
+static int nnp_dsa_svid_walk_cb(struct net_device *lower_dev,
+				struct netdev_nested_priv *nested)
+{
+	struct nnp_dsa_svid_walk_ctx *ctx = nested->data;
+
+	if (nnp_match_single_dsa_lan_svid(ctx->priv, lower_dev, &ctx->svid)) {
+		ctx->found = true;
+		return 1;
+	}
+	return 0;
+}
+
+static u16 nnp_dev_get_dsa_lan_svid(const struct nnp_priv *priv,
+				    const struct net_device *dev)
+{
+	struct nnp_dsa_svid_walk_ctx ctx;
+	struct netdev_nested_priv nested;
+	u16 svid = 0U;
+
+	if (!priv || !priv->has_lan_conduit || !dev ||
+	    !READ_ONCE(priv->lan_ndev) || netif_is_bridge_master(dev))
+		return 0U;
+	if (nnp_match_single_dsa_lan_svid(priv, dev, &svid))
+		return svid;
+	ctx.priv = priv;
+	ctx.svid = 0U;
+	ctx.found = false;
+	nested.flags = 0;
+	nested.data = &ctx;
+	rcu_read_lock();
+	netdev_walk_all_lower_dev_rcu((struct net_device *)dev,
+				      nnp_dsa_svid_walk_cb, &nested);
+	rcu_read_unlock();
+	return ctx.found ? ctx.svid : 0U;
+}
+
 static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
 						 u8 in_port)
 {
@@ -2490,6 +2574,9 @@ static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
 	else if (priv->companion_port && priv->companion_lan_ndev &&
 		 nnp_effective_comp_hw_port(priv) == in_port)
 		ndev = priv->companion_lan_ndev;
+	else if (priv->has_lan_conduit && READ_ONCE(priv->lan_ndev) &&
+		 in_port == NNP_LAN_CONDUIT_HW_PORT)
+		ndev = READ_ONCE(priv->lan_ndev);
 	else if (priv->primary_ndev && priv->primary_hw_port == in_port)
 		ndev = priv->primary_ndev;
 	else if (priv->pon_ndev && priv->pon_hw_port == in_port)
@@ -2610,6 +2697,7 @@ static int nnp_parse_cls_rule_ctx(struct nnp_kmod_priv *vpriv,
 				  int in_ifindex,
 				  u8 in_hw_port,
 				  bool in_is_companion_lan,
+				  u16 in_dsa_svid,
 				  struct flow_cls_offload *f,
 				  struct nnp_ft_parsed_acts *pa,
 				  struct nnp_ft_nh_spec *v1_nh,
@@ -2627,6 +2715,7 @@ static int nnp_parse_cls_rule_ctx(struct nnp_kmod_priv *vpriv,
 	u16 addr_type = 0U;
 	bool has_redirect = false, needs_nh = false;
 	bool out_is_companion_lan = false;
+	u16 out_dsa_svid = 0U;
 	bool in_wifi = nnp_is_wifi_in_hw_port(vpriv, in_hw_port);
 	int i, ret;
 
@@ -2719,6 +2808,8 @@ static int nnp_parse_cls_rule_ctx(struct nnp_kmod_priv *vpriv,
 						    &pa->out_port) == 0) {
 				has_redirect = true;
 				out_is_companion_lan = nnp_dev_is_companion_lan(
+					&vpriv->base, act->dev);
+				out_dsa_svid = nnp_dev_get_dsa_lan_svid(
 					&vpriv->base, act->dev);
 			}
 			break;
@@ -2957,6 +3048,65 @@ static int nnp_parse_cls_rule_ctx(struct nnp_kmod_priv *vpriv,
 			/* Strip ZX279201 0x0703 outer tag onto non-companion egress */
 			v2_nh->vlan_op = NNP_VLAN_OP_POP;
 			needs_nh = true;
+		}
+	}
+
+	if (vpriv->base.has_lan_conduit && READ_ONCE(vpriv->base.lan_ndev)) {
+		if ((pa->in_port == NNP_LAN_CONDUIT_HW_PORT && !in_dsa_svid) ||
+		    (pa->out_port == NNP_LAN_CONDUIT_HW_PORT && !out_dsa_svid))
+			return -EOPNOTSUPP;
+	}
+
+	if (unlikely(in_dsa_svid || out_dsa_svid)) {
+		if ((in_dsa_svid && out_dsa_svid) ||
+		    in_is_companion_lan || out_is_companion_lan)
+			return -EOPNOTSUPP;
+		if (in_dsa_svid) {
+			/*
+			 * RTL8372N tags user port `p` (4..7) with outer 0x8100
+			 * S-VID `55 + p` (59..62) toward XMAC0 (HW Port 5).
+			 * Reject stacked customer VLANs on LAN ingress because
+			 * SDT 2/3 keys match only a single outer VID.
+			 */
+			if (pa->vid || pa->cvid)
+				return -EOPNOTSUPP;
+			pa->vid = in_dsa_svid;
+			if (v2_nh->vlan_op == NNP_VLAN_OP_NONE) {
+				v2_nh->vlan_op = NNP_VLAN_OP_POP;
+				needs_nh = true;
+			} else if (v2_nh->vlan_op == NNP_VLAN_OP_PUSH &&
+				   !v2_nh->qinq_push) {
+				/* Collapse implicit POP(S-VID) + PUSH(WAN VID) */
+				v2_nh->vlan_op = NNP_VLAN_OP_MANGLE;
+				needs_nh = true;
+			} else {
+				return -EOPNOTSUPP;
+			}
+		} else {
+			if (v2_nh->vlan_op == NNP_VLAN_OP_NONE) {
+				v2_nh->vlan_op = NNP_VLAN_OP_PUSH;
+				v2_nh->outer_tpid = ETH_P_8021Q;
+				v2_nh->outer_tci = out_dsa_svid;
+				v2_nh->qinq_push = 0U;
+				needs_nh = true;
+			} else if (v2_nh->vlan_op == NNP_VLAN_OP_POP) {
+				/* Collapse POP(WAN VID) + PUSH(S-VID) */
+				v2_nh->vlan_op = NNP_VLAN_OP_MANGLE;
+				v2_nh->outer_tpid = ETH_P_8021Q;
+				v2_nh->outer_tci = out_dsa_svid;
+				v2_nh->qinq_push = 0U;
+				needs_nh = true;
+			} else if (v2_nh->vlan_op == NNP_VLAN_OP_PUSH &&
+				   !v2_nh->qinq_push) {
+				v2_nh->qinq_push = 1U;
+				v2_nh->inner_tci = v2_nh->outer_tci;
+				v2_nh->outer_tpid = ETH_P_8021Q;
+				v2_nh->outer_tci = out_dsa_svid;
+				v2_nh->vlan_op = NNP_VLAN_OP_PUSH;
+				needs_nh = true;
+			} else {
+				return -EOPNOTSUPP;
+			}
 		}
 	}
 
@@ -3736,7 +3886,7 @@ static struct nnp_ft_par_ctx *nnp_ft_acquire_par_ctx(struct nnp_ft_state *st)
 
 static int nnp_ft_cls_replace(struct nnp_kmod_priv *vpriv, int in_ifindex,
 			      u8 in_hw_port, bool in_is_companion_lan,
-			      struct flow_cls_offload *f)
+			      u16 in_dsa_svid, struct flow_cls_offload *f)
 {
 	struct nnp_ft_state *st = vpriv->v2_ft;
 	struct nnp_ft_par_ctx *pctx;
@@ -3750,8 +3900,8 @@ static int nnp_ft_cls_replace(struct nnp_kmod_priv *vpriv, int in_ifindex,
 	if (likely(pctx != NULL)) {
 		down_read(&st->topology_rwsem);
 		ret = nnp_parse_cls_rule_ctx(vpriv, in_ifindex, in_hw_port,
-					     in_is_companion_lan, f,
-					     &pctx->pa, &pctx->v1_nh,
+					     in_is_companion_lan, in_dsa_svid,
+					     f, &pctx->pa, &pctx->v1_nh,
 					     &pctx->v2_nh, &is_ipv6,
 					     &needs_nh);
 		if (ret) {
@@ -3783,7 +3933,7 @@ static int nnp_ft_cls_replace(struct nnp_kmod_priv *vpriv, int in_ifindex,
 	mutex_lock(&vpriv->base.datapath_lock);
 	down_write(&st->topology_rwsem);
 	ret = nnp_parse_cls_rule_ctx(vpriv, in_ifindex, in_hw_port,
-				     in_is_companion_lan, f,
+				     in_is_companion_lan, in_dsa_svid, f,
 				     &st->pa_scratch, &st->v1_nh_scratch,
 				     &st->v2_nh_scratch, &is_ipv6, &needs_nh);
 	if (!ret)
@@ -4103,6 +4253,7 @@ static int nnp_ft_block_cb(enum tc_setup_type type, void *type_data,
 		struct net_device *idev;
 		u8 in_hw_port = 0U;
 		bool in_is_companion_lan = false;
+		u16 in_dsa_svid = 0U;
 		int in_ifindex;
 		int mret = -EOPNOTSUPP;
 
@@ -4119,15 +4270,18 @@ static int nnp_ft_block_cb(enum tc_setup_type type, void *type_data,
 		if (idev) {
 			mret = nnp_resolve_out_hw_port(&vpriv->base, idev,
 						       &in_hw_port);
-			if (!mret)
+			if (!mret) {
 				in_is_companion_lan = nnp_dev_is_companion_lan(
 					&vpriv->base, idev);
+				in_dsa_svid = nnp_dev_get_dsa_lan_svid(
+					&vpriv->base, idev);
+			}
 		}
 		rcu_read_unlock();
 		if (mret)
 			return -EOPNOTSUPP;
 		return nnp_ft_cls_replace(vpriv, in_ifindex, in_hw_port,
-					  in_is_companion_lan, f);
+					  in_is_companion_lan, in_dsa_svid, f);
 	}
 	case FLOW_CLS_STATS:
 		return nnp_ft_cls_stats(vpriv, f);
@@ -4585,6 +4739,54 @@ static int nnp_tc_cls_block_cb(enum tc_setup_type type, void *type_data,
 	}
 }
 
+int nnp_flow_offload_setup_ft(struct nnp_priv *priv, void *type_data)
+{
+	struct nnp_kmod_priv *vpriv = priv ? nnp_from_base(priv) : NULL;
+	struct flow_block_offload *f = type_data;
+	struct flow_block_cb *block_cb;
+
+	if (!vpriv || !vpriv->v2_ft || !f)
+		return -EOPNOTSUPP;
+
+	/*
+	 * Share a single block_cb per `f->block` across all NPU netdevs
+	 * (lan1..lan5/pon/lan-cpu0) so `nf_flow_table` never invokes REPLACE/
+	 * STATS/DESTROY multiple times per flow, while distinct `f->block`
+	 * instances (such as `fw4` dry-run probe & atomic reload) still bind
+	 * concurrently.
+	 */
+	switch (f->command) {
+	case FLOW_BLOCK_BIND:
+		block_cb = flow_block_cb_lookup(f->block, nnp_ft_block_cb,
+						vpriv->v2_ft);
+		if (block_cb) {
+			flow_block_cb_incref(block_cb);
+			return 0;
+		}
+		block_cb = flow_block_cb_alloc(nnp_ft_block_cb, vpriv->v2_ft,
+					       vpriv, NULL);
+		if (IS_ERR(block_cb))
+			return PTR_ERR(block_cb);
+		flow_block_cb_incref(block_cb);
+		flow_block_cb_add(block_cb, f);
+		list_add_tail(&block_cb->driver_list,
+			      &vpriv->v2_ft->block_cb_list);
+		return 0;
+	case FLOW_BLOCK_UNBIND:
+		block_cb = flow_block_cb_lookup(f->block, nnp_ft_block_cb,
+						vpriv->v2_ft);
+		if (!block_cb)
+			return -ENOENT;
+		if (!flow_block_cb_decref(block_cb)) {
+			flow_block_cb_remove(block_cb, f);
+			list_del(&block_cb->driver_list);
+		}
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 /* Shared exported symbol for `nnp_netdev_ops` & `nnp_pon_netdev_ops` */
 int nnp_ndo_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		      void *type_data)
@@ -4635,43 +4837,7 @@ int nnp_ndo_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	}
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
-
-	/*
-	 * Share a single block_cb per `f->block` across all NPU netdevs
-	 * (lan1..lan5/pon) so `nf_flow_table` never invokes REPLACE/STATS/
-	 * DESTROY 5x per flow, while distinct `f->block` instances (such as
-	 * `fw4` dry-run probe & atomic reload) still bind concurrently.
-	 */
-	switch (f->command) {
-	case FLOW_BLOCK_BIND:
-		block_cb = flow_block_cb_lookup(f->block, nnp_ft_block_cb,
-						vpriv->v2_ft);
-		if (block_cb) {
-			flow_block_cb_incref(block_cb);
-			return 0;
-		}
-		block_cb = flow_block_cb_alloc(nnp_ft_block_cb, vpriv->v2_ft,
-					       vpriv, NULL);
-		if (IS_ERR(block_cb))
-			return PTR_ERR(block_cb);
-		flow_block_cb_incref(block_cb);
-		flow_block_cb_add(block_cb, f);
-		list_add_tail(&block_cb->driver_list,
-			      &vpriv->v2_ft->block_cb_list);
-		return 0;
-	case FLOW_BLOCK_UNBIND:
-		block_cb = flow_block_cb_lookup(f->block, nnp_ft_block_cb,
-						vpriv->v2_ft);
-		if (!block_cb)
-			return -ENOENT;
-		if (!flow_block_cb_decref(block_cb)) {
-			flow_block_cb_remove(block_cb, f);
-			list_del(&block_cb->driver_list);
-		}
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	return nnp_flow_offload_setup_ft(priv, type_data);
 }
 
 /* Shared exported symbol called by `nnp_xmac.o`, `nnp_pon_dev.o`, and netdev stop */

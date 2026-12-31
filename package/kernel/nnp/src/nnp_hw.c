@@ -2387,9 +2387,19 @@ static void nnp_route_clk_set(struct nnp_priv *priv, bool enable)
 	u32 val;
 
 	if (!enable) {
-		if (!priv->is_zx279132)
+		if (!priv->is_zx279132) {
 			writel(readl(priv->nppt_base + NNP_ROUTE_CLK) & ~BIT(0),
 			       priv->nppt_base + NNP_ROUTE_CLK);
+			if (!priv->multi_port_mode && !priv->has_pon_port &&
+			    priv->primary_xmac_idx == 1U) {
+				if (priv->pon_route)
+					(void)regmap_write(priv->pon_route, 0,
+							   1U);
+				val = readl(priv->nppt_base + NNP_ROUTE_CTRL);
+				writel(val | BIT(2),
+				       priv->nppt_base + NNP_ROUTE_CTRL);
+			}
+		}
 		return;
 	}
 
@@ -2417,6 +2427,12 @@ static void nnp_route_clk_set(struct nnp_priv *priv, bool enable)
 	} else if (!priv->is_zx279132) {
 		writel(readl(priv->nppt_base + NNP_ROUTE_CLK) | BIT(0),
 		       priv->nppt_base + NNP_ROUTE_CLK);
+		if (!priv->has_pon_port && priv->primary_xmac_idx == 1U) {
+			if (priv->pon_route)
+				(void)regmap_write(priv->pon_route, 0, 0U);
+			val = readl(priv->nppt_base + NNP_ROUTE_CTRL);
+			writel(val & ~BIT(2), priv->nppt_base + NNP_ROUTE_CTRL);
+		}
 	}
 }
 

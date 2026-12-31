@@ -13,8 +13,8 @@
 #define UX3326S_CAL_SIZE	5744	/* bob_ux3326s.bin, last 4 bytes IEEE CRC32 LE */
 #define UX3326_CAL_MAX		UX3326S_CAL_SIZE
 #define FTTR_ONU_STALE_SEC	30LL
-/* A slave in service without light: this many looks, FTTR_LOS_SCAN_MS apart,
- * with LOSi or LOFi set and nothing received in between (stock: 5 scans)
+/* A slave in service without light: this many scans, FTTR_LOS_SCAN_MS apart,
+ * with LOSi or LOFi set and nothing received in between (default: 5 scans)
  */
 #define FTTR_LOS_SCANS		5U
 #define FTTR_LOS_SCAN_MS	1000
@@ -44,26 +44,25 @@
 #define FTTR_BURST_GAP		0x90U
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
 /* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging.
- * With the 2x receiver as stock GPON; the older pair goes with urx_profile
- * 'legacy'.
+ * With the 2x receiver using standard GPON defaults; the older pair goes with
+ * urx_profile 'legacy'.
  */
 #define FTTR_T3_PRERANGED	0x77U
 #define FTTR_T3_RANGED		0x11U
 #define FTTR_T3_PRERANGED_LEGACY	0x28U
 #define FTTR_T3_RANGED_LEGACY	0x20U
-/* The native 1.244G receiver with its older setup (G7615V2) locks with a longer
- * one, both before and after ranging; with the stock setup it has the pair
- * above. With guard time and delimiter it still fits FTTR_BURST_GAP.
+/* The native 1.244G receiver with its G7615V2 register set locks with a longer
+ * preamble both before and after ranging; with the default profile it uses the
+ * pair above. With guard time and delimiter it still fits FTTR_BURST_GAP.
  */
 #define FTTR_T3_NATIVE		0x77U
 /*
  * Hardware SR-DBA (zte_fttr.global.dba_mode 'hw'): the DBA engine of the ZX201
- * builds every bandwidth map from the T-CONT table and the DBRu reports, as the
- * stock G7615AV5 mini-OLT does (xpondrvARM32.bin V3.0.6P3N3,
- * Sub_DbaManagerEnable @0x21ed00). 'static' is the CPU-written even split.
- * Stock BwManagerConfigInit_Gpon @0x21ca6c: burst gap 0x80 bytes, maps of
- * 4 frames, min_access_len_g 0x2c, FEC length 0x55. Guard time (4) and
- * delimiter (3) leave 121 bytes of the gap for the type 3 preamble.
+ * builds every bandwidth map from the T-CONT table and the DBRu reports, while
+ * 'static' uses a CPU-written even split.
+ * GPON BWmap defaults: burst gap 0x80 bytes, maps of 4 frames,
+ * min_access_len_g 0x2c, FEC length 0x55. Guard time (4) and delimiter (3)
+ * leave 121 bytes of the gap for the type 3 preamble.
  */
 #define FTTR_DBA_BURST_GAP	0x80U
 #define FTTR_DBA_MAX_ACCESS	0x180U
@@ -71,7 +70,7 @@
 #define FTTR_DBA_FEC_LEN	0x55U
 #define FTTR_DBA_RND		7U	/* be_rnd / na_rnd */
 #define FTTR_DBA_FRAMES_PER_MAP	4U
-/* Stock Dba_UsBwInit_Gpon @0x215ee4 (link not in TDM mode):
+/* Upstream GPON BWmap budget (link not in TDM mode):
  * sleft0 = (frame - gap - fec) * fpm, the bytes of a map for the T-CONTs;
  * sleft1 = frame * (fpm - 2) - (fpm - 3) * (gap + fec), the same for a map
  * that carries a serial number / ranging window (two of its frames).
@@ -79,11 +78,10 @@
 #define FTTR_DBA_SLEFT0		((19440U - FTTR_DBA_BURST_GAP - FTTR_DBA_FEC_LEN) * FTTR_DBA_FRAMES_PER_MAP)	/* 76908 */
 #define FTTR_DBA_SLEFT1		(19440U * (FTTR_DBA_FRAMES_PER_MAP - 2U) - \
 				 (FTTR_DBA_FRAMES_PER_MAP - 3U) * (FTTR_DBA_BURST_GAP + FTTR_DBA_FEC_LEN))	/* 38667 */
-/* Per T-CONT values. A table unit is (rm + 1) * 8000 / 4 bytes/s (stock
- * TcontCfgMake @0x21a850), rm = 1 for a 2.488G slave. Non-zero values are at
- * least min_access_len_g. OMCC: Dba_GPON_GetOmciTcontBw @0x40f14c, fixed
- * 44 units both ways. Data: auto_add_tcont @0x38c8ec, fix 100000 B/s, assured
- * 200000 B/s, max 1230 Mb/s (2460 Mb/s for a 2.488G slave), class 6.
+/* Per T-CONT values. A table unit is (rm + 1) * 8000 / 4 bytes/s, where rm = 1
+ * for a 2.488G slave. Non-zero values are at least min_access_len_g.
+ * OMCC: fixed 44 units both ways. Data: fixed 100000 B/s, assured 200000 B/s,
+ * max 1230 Mb/s (2460 Mb/s for a 2.488G slave), class 6.
  */
 #define FTTR_DBA_UNIT_BPS	(8000U / FTTR_DBA_FRAMES_PER_MAP)	/* 2000 at rm 0 */
 #define FTTR_DBA_OMCC_UNITS	FTTR_DBA_MIN_ACCESS
@@ -196,11 +194,10 @@
 #define FTTR_GARBLED_GAP_MAX	60LL
 #define FTTR_GARBLED_MAX	12U	/* stop cycling laser on sustained weak-signal/noise */
 /*
- * Drift control, as the stock Sub_Drift_Control_Timeout_Process (xpondrv
- * @0x443da8) does it for GPON links: every interval the average drift per
+ * GPON upstream burst drift control: every interval the average drift per
  * drifted burst is compared with L = limit / 2 and the EqD moves one step of
- * L bits, only while the receiver flags DOWi. Stock defaults; its Verify
- * allows interval >= 100 ms and limit <= 16.
+ * L bits, only while the receiver flags DOWi. Validated bounds: interval
+ * >= 100 ms and limit <= 16.
  */
 #define FTTR_DRIFT_INTERVAL_MS	100U
 #define FTTR_DRIFT_LIMIT	8U
@@ -538,12 +535,13 @@ struct fttr_onu {
 	int64_t last_seen_mono;
 	int64_t assign_mono;	/* last Assign_ONU-ID, bounds O4 */
 	int64_t provision_mono;	/* last sign of progress in OMCI provisioning */
-	int64_t prov_sent_ms;	/* when the request in flight was sent */
+	int64_t prov_sent_ms;	/* most recent attempt, even on a local failure */
 	uint16_t prov_tid;	/* its transaction ID */
 	uint16_t prov_step;
 	uint16_t prov_total;	/* MIB upload length */
 	uint8_t prov_phase;	/* enum omci_prov_phase */
-	uint8_t prov_resends;
+	uint8_t prov_resends;	/* retry slots used, including local failures */
+	uint8_t prov_sent;	/* successful sends of this transaction */
 	bool prov_failed;	/* a request the service depends on was rejected */
 	bool mib_counts;	/* the ONU maintains its MIB data sync counter */
 	bool mib_check;		/* asked for its data GEM port, because the counter is 0 */
@@ -565,7 +563,7 @@ struct fttr_onu {
 	uint16_t omci_iphost;	/* ME 134 */
 	uint16_t omci_mgmt_vid;	/* VID this provisioning run uses, 0 = none */
 	/* ZWRT marker probe of this run; reset when the run starts */
-	bool omci_zwrt_done;	/* probe answered, refused or timed out */
+	bool omci_zwrt_done;	/* probe answered or attempts exhausted */
 	bool omci_is_zwrt;
 	uint16_t omci_zwrt_caps;
 	uint8_t omci_zwrt_mac[6];
@@ -712,11 +710,11 @@ struct fttr_cfg {
 	bool hw_upstream;
 	uint8_t mcast_unicast;	/* enum fttr_mc_uc_mode */
 	uint8_t drift_mode;	/* enum fttr_drift_mode */
-	uint8_t drift_limit;	/* stock drift_control_limit */
-	uint16_t drift_interval_ms;	/* stock drift_control_interval */
+	uint8_t drift_limit;	/* UCI drift_control_limit */
+	uint16_t drift_interval_ms;	/* UCI drift_control_interval */
 	uint8_t urx_profile;	/* enum fttr_urx_profile */
 	uint8_t dba_mode;	/* enum fttr_dba_mode, read at start only */
-	/* hw DBA only. 0 = stock: assured 200000 B/s, max 1230 Mb/s */
+	/* hw DBA only. 0 = default: assured 200000 B/s, max 1230 Mb/s */
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
@@ -742,7 +740,7 @@ struct fttr_cfg {
 
 /* Setup of the receiver, see zx201_urx_apply_rate() and zx201_urx_apply_native() */
 enum fttr_urx_profile {
-	FTTR_URX_AUTO = 0,	/* in cfg: stock, native receiver: board default; in effect: native receiver with the older values */
+	FTTR_URX_AUTO = 0,	/* in cfg: default profile, native receiver: board default; in effect: native receiver with older values */
 	FTTR_URX_LEGACY,
 	FTTR_URX_STOCK,
 };
@@ -757,14 +755,14 @@ enum fttr_native_set {
 /* zte_fttr.global.drift_control */
 enum fttr_drift_mode {
 	FTTR_DRIFT_OFF = 0,
-	FTTR_DRIFT_ON,		/* stock behaviour */
+	FTTR_DRIFT_ON,		/* active EqD adjustment */
 	FTTR_DRIFT_MONITOR,	/* read and log, never move an EqD */
 	FTTR_DRIFT_AUTO,	/* on where fttr_urx_watched() */
 };
 
 /* zte_fttr.global.dba_mode */
 enum fttr_dba_mode {
-	FTTR_DBA_HW = 0,	/* stock: ZX201 hardware SR-DBA */
+	FTTR_DBA_HW = 0,	/* ZX201 hardware SR-DBA */
 	FTTR_DBA_STATIC,	/* CPU-written even split of every frame */
 	FTTR_DBA_AUTO,		/* default: hw with the 2x receiver, static with a native one */
 };
@@ -775,7 +773,7 @@ enum fttr_dba_reason {
 	FTTR_DBA_R_CONFIG,	/* dba_mode 'static' */
 	FTTR_DBA_R_NATIVE,	/* dba_mode 'auto' with a native 1.244G receiver */
 	FTTR_DBA_R_GUARD,	/* earlier hw starts did not finish */
-	FTTR_DBA_R_CBARDY,	/* BWmap engine never ready (stock: Err 3) */
+	FTTR_DBA_R_CBARDY,	/* BWmap engine never ready (timeout error 3) */
 	FTTR_DBA_R_INIT,	/* register access failed during the hw start */
 	FTTR_DBA_R_NO_GRANTS,	/* watchdog: no slave gets through */
 	FTTR_DBA_R_NO_GRANTS_PROV,	/* established slaves silent together, unconfirmed */
@@ -815,10 +813,37 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 		    uint32_t guaranteed_mbps, uint32_t max_mbps,
 		    struct fttr_dba_table *t);
 
+/* Process totals across all ONUs. The six frame classes below are exclusive.
+ * ETH_P_ALL may deliver local requests too, so these are socket observations,
+ * independent of the hardware counters returned by onu_stats.
+ */
+struct fttr_omci_rx {
+	uint64_t socket_errors;
+	uint64_t socket_frames;
+	uint64_t short_frames;
+	uint64_t other_tpid;
+	uint64_t bad_format;
+	uint64_t non_response;
+	uint64_t unknown_gem;
+	uint64_t responses;		/* includes polls and late replies */
+	uint64_t provision_matches;	/* subset matching the pending transaction */
+};
+
+/* Process totals for provisioning requests (including retries), not polls.
+ * A full socket write does not imply delivery on the optical link.
+ */
+struct fttr_omci_tx {
+	uint64_t provision_attempts;
+	uint64_t provision_errors;
+	uint32_t last_errno;		/* last failure, zero until then, EIO for short write */
+};
+
 struct fttr_ctx {
 	int periph_fd;
 	int omci_sock;
 	int omci_ifindex;
+	struct fttr_omci_rx omci_rx;
+	struct fttr_omci_tx omci_tx;
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
@@ -1052,6 +1077,7 @@ const char *omci_olt_mgmt_state_name(const struct fttr_ctx *ctx, const struct ft
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */
+bool fttr_g301_auto_olt_led(void);
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force);
 void fttr_flush_onu_datapath(uint8_t onu_id);
 void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms);

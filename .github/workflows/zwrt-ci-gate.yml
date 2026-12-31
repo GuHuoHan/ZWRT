@@ -5,19 +5,21 @@ on:
     branches:
       - master
     paths:
+      - 'feeds.conf.default'
       - 'target/linux/zte/**'
       - 'target/linux/generic/**'
       - 'package/zte/**'
       - 'package/fxfall/**'
+      - 'package/zx279131/**'
       - 'package/kernel/nnp/**'
-      - 'package/kernel/zte-nnp-wed/**'
-      - 'package/kernel/zte-npu-*/**'
+      - 'package/kernel/zte-*/**'
       - 'package/utils/nnp-ctl/**'
       - 'package/firmware/zte/**'
       - 'package/kernel/linux/modules/zte.mk'
       - 'include/**'
       - 'rules.mk'
       - 'Makefile'
+      - '.github/CODEOWNERS'
       - '.github/workflows/zwrt-ci-gate.yml'
   pull_request:
     branches:
@@ -73,10 +75,29 @@ jobs:
               r"harden-manifest\.json|nf_flow_sqm_set_proc_hidden|\.zdiag)\b"
           )
           RETIRED_PKG_RE = re.compile(
-              r"\bkmod-zte-(?:npu|fnoffload|npu-pon|direct-ge|rtl8372n)\b"
+              r"\bkmod-zte-(?:npu|fnoffload|npu-pon|direct-ge)\b"
           )
           FORBIDDEN_DEFCONFIG_RE = re.compile(
               r"^#\s*CONFIG_PACKAGE_(?:kmod-nnp|nnp-firmware|kmod-zte-|zte-|luci-app-zte-)\S+\s+is not set"
+          )
+          LOCAL_ABS_PATH_RE = re.compile(
+              r"(?:/Volumes/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+          )
+          RE_DISASM_RE = re.compile(
+              r"\b(?:IDA\s*Pro|Ghidra|radare2|Binary\s*Ninja|Hex-Rays)\b|反汇编|反编译|逆向对照|逆向推导",
+              re.I,
+          )
+          PROPRIETARY_HDR_RE = re.compile(
+              r"(?:Proprietary\s+and\s+Confidential|Confidential\s+and\s+Proprietary|ZTE\s+Corporation.*(?:Confidential|All\s+Rights\s+Reserved))",
+              re.I,
+          )
+          OEM_KMOD_REF_RE = re.compile(r"\b(?:zx_ppu|zxic_|zte_bsp)\w*\.(?:ko|so)\b", re.I)
+          OEM_COMMENT_RE = re.compile(
+              r"原厂|对照原厂|源自原厂|来自原厂|厂商固件|闭源驱动|"
+              r"\b(?:stock\s+(?:fw|firmware|driver|kernel|rom|impl)|"
+              r"OEM\s+(?:fw|firmware|driver|sdk|bsp|impl|disasm|symbol)|"
+              r"vendor\s+(?:fw|firmware|sdk|bsp|blob))\b",
+              re.I,
           )
 
           fails: list[str] = []
@@ -187,37 +208,73 @@ jobs:
               fails.append("Non-standard configs/*.defconfig detected in repository")
           if (ROOT / "target/linux/zte/harden-manifest.json").exists():
               fails.append("Retired target/linux/zte/harden-manifest.json present")
+          if (ROOT / "package/firmware/zte/flies").exists():
+              fails.append("Forbidden vendor binary directory package/firmware/zte/flies/ detected")
+          for blob_pat in ("BOB_GN28L96_*.bin", "zx279133-npu.bin", "zx279132-npu.bin"):
+              for hit in sorted((ROOT / "package").rglob(blob_pat)):
+                  fails.append(f"Forbidden vendor binary blob detected: {hit.relative_to(ROOT)}")
+          for ko_dir in (ROOT / "package", ROOT / "target/linux/zte"):
+              if ko_dir.is_dir():
+                  for ko in sorted(ko_dir.rglob("*.ko")):
+                      fails.append(f"Closed-source/prebuilt kernel module detected: {ko.relative_to(ROOT)}")
 
           zte_mk = (ROOT / "target/linux/zte/Makefile").read_text(encoding="utf-8", errors="ignore")
           for ln in zte_mk.splitlines():
               if ln.startswith("FEATURES:=") and "ubifs" in ln.split():
                   fails.append("target/linux/zte/Makefile FEATURES must not include `ubifs` (keep `nand` only)")
 
-          for pkg_dir in (
+          scan_pkg_dirs = [
               ROOT / "package/zte",
               ROOT / "package/fxfall",
               ROOT / "package/kernel/nnp",
-              ROOT / "package/kernel/zte-nnp-wed",
+              ROOT / "package/utils/nnp-ctl",
               ROOT / "package/firmware/zte",
               ROOT / "target/linux/zte",
-          ):
+          ]
+          if (ROOT / "package/kernel").is_dir():
+              scan_pkg_dirs.extend(sorted(d for d in (ROOT / "package/kernel").glob("zte-*") if d.is_dir()))
+
+          oem_legacy_hits: list[str] = []
+          for pkg_dir in scan_pkg_dirs:
               if not pkg_dir.is_dir():
                   continue
               for f in pkg_dir.rglob("*"):
-                  if not f.is_file() or f.suffix in (".bin", ".png", ".ico"):
+                  if not f.is_file() or f.suffix in (".bin", ".png", ".ico", ".tar", ".xz", ".gz", ".ko"):
                       continue
+                  rel = str(f.relative_to(ROOT))
+                  is_license = f.name.upper().startswith("LICENSE")
+                  is_po = f.suffix.lower() == ".po"
                   txt = f.read_text(encoding="utf-8", errors="ignore")
+                  if rel.startswith(("package/kernel/nnp/", "package/kernel/zte-")) and "LicenseRef-ZWRT-NNP-Firmware" in txt:
+                      fails.append(f"License mixing (LicenseRef-ZWRT-NNP-Firmware in GPL driver): {rel}")
+                  if rel.startswith("package/firmware/zte/files/nnp/") and "GPL-2.0" in txt:
+                      fails.append(f"License mixing (GPL-2.0 inside nnp-firmware tree): {rel}")
                   for idx, raw_ln in enumerate(txt.splitlines(), 1):
                       if FORBIDDEN_DEFCONFIG_RE.match(raw_ln):
-                          fails.append(f"Forbidden `# CONFIG_PACKAGE_... is not set` in {f.relative_to(ROOT)}:{idx}")
+                          fails.append(f"Forbidden `# CONFIG_PACKAGE_... is not set` in {rel}:{idx}")
+                      if LOCAL_ABS_PATH_RE.search(raw_ln):
+                          fails.append(f"Local absolute path leaked in {rel}:{idx}")
+                      if PROPRIETARY_HDR_RE.search(raw_ln):
+                          fails.append(f"Proprietary confidentiality/copyright header in {rel}:{idx}")
+                      if OEM_KMOD_REF_RE.search(raw_ln):
+                          fails.append(f"Closed-source module reference in {rel}:{idx}")
+                      if not is_license and RE_DISASM_RE.search(raw_ln):
+                          fails.append(f"Disassembly/reverse-engineering reference in {rel}:{idx}")
+                      if not is_license and not is_po and OEM_COMMENT_RE.search(raw_ln):
+                          oem_legacy_hits.append(f"{rel}:{idx}")
                       if f.parent != PATCH_DIR:
                           m_ret = RETIRED_RE.search(raw_ln)
                           if m_ret:
-                              fails.append(f"Retired symbol `{m_ret.group(0)}` in {f.relative_to(ROOT)}:{idx}")
+                              fails.append(f"Retired symbol `{m_ret.group(0)}` in {rel}:{idx}")
                           if (f.name == "Makefile" or f.name == "Config.in" or f.suffix == ".mk") and not raw_ln.lstrip().startswith("#"):
                               m_pkg = RETIRED_PKG_RE.search(raw_ln)
                               if m_pkg:
-                                  fails.append(f"Retired legacy package `{m_pkg.group(0)}` in {f.relative_to(ROOT)}:{idx}")
+                                  fails.append(f"Retired legacy package `{m_pkg.group(0)}` in {rel}:{idx}")
+
+          if oem_legacy_hits:
+              warns.append(
+                  f"Legacy non-clean-room wording in {len(oem_legacy_hits)} existing lines (clean when touching files; e.g. {', '.join(oem_legacy_hits[:5])})"
+              )
 
           # 3b. Ensure NNP packages are 100% self-contained (zero external npu-sdk / TOPDIR/.. refs)
           for mk_rel in (
@@ -231,7 +288,30 @@ jobs:
                   mk_txt = mk_p.read_text(encoding="utf-8", errors="ignore")
                   if "TOPDIR)/.." in mk_txt or "npu-sdk" in mk_txt:
                       fails.append(f"External out-of-tree SDK reference found in {mk_rel}")
-          oks.append("Open-source cleanliness, self-contained NNP Makefiles & target FEATURES checks passed")
+
+          # 3c. Strict clean-room comment check on newly added PR diff lines
+          if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_SHA"):
+              pr_diff = subprocess.run(
+                  ["git", "diff", "-U0", f"{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}"],
+                  text=True, capture_output=True, check=False,
+              ).stdout
+              cur_diff_file = ""
+              pr_oem_hits = 0
+              for dln in pr_diff.splitlines():
+                  if dln.startswith("+++ b/"):
+                      cur_diff_file = dln[6:].strip()
+                  elif dln.startswith("+") and not dln.startswith("+++"):
+                      if not cur_diff_file or cur_diff_file.startswith(".github/workflows/"):
+                          continue
+                      if Path(cur_diff_file).name.upper().startswith("LICENSE") or cur_diff_file.endswith(".po"):
+                          continue
+                      if OEM_COMMENT_RE.search(dln[1:]):
+                          pr_oem_hits += 1
+                          if pr_oem_hits <= 5:
+                              fails.append(
+                                  f"Clean-room comment violation in PR diff `{cur_diff_file}`: forbidden OEM/vendor wording in added line"
+                              )
+          oks.append("Open-source cleanliness, comment compliance, self-contained NNP Makefiles & target FEATURES checks passed")
 
           # 4. Device profile & DTS cross-validation
           mk_files = [p for p in sorted(IMG_DIR.rglob("*.mk")) if p.name != "Makefile"]

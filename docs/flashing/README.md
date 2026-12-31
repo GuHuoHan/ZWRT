@@ -51,7 +51,7 @@
 | **中兴 ZXHN F7005MV3** *(移动版)* | `zte_f7005mv3` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M + 233M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7005mv3.md](ttl-flash-f7005mv3.md) |
 | **中兴 ZXHN F7005TV3** *(电信 `vid=4`)* | `zte_f7005tv3` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7005tv3.md](ttl-flash-f7005tv3.md) |
 | **中兴 ZXHN F7015MV3** *(移动 `vid=2`)* | `zte_f7015mv3` | <kbd>🔵 测试中</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | 同系参考 [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md)（先核对 `/proc/mtd`） |
-| **中兴 ZXHN F7015TV3** *(电信 `vid=1`)* | `zte_f7015tv3` | <kbd>🟡 部分可用</kbd> | `nand-ubi` 需改 env (`16M @0x900000 + 230M UBI`，保留 4M `parameter tags`) | `sysupgrade.bin` + `initramfs.itb` | 通用 `nand-ubi` 流程（**内核偏移 `0x900000`，刷前先备份**） |
+| **中兴 ZXHN F7015TV3** *(电信 `vid=1`)* | `zte_f7015tv3` | <kbd>🟡 部分可用</kbd> | `nand-ubi` 需改 env (`16M @0x900000 + 230M UBI`，保留 4M `parameter tags`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7015tv3.md](ttl-flash-f7015tv3.md)（免 TTL 实录，**内核偏移 `0x900000`**） |
 | **中兴 ZXHN F7015UV3b** *(联通 `vid=80`)* | `zte_f7015uv3b` | <kbd>🔵 测试中</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **星网锐捷 STAR SG651H** | `star_sg651h` | <kbd>🟢 已验证</kbd> | `nand-ubi` (`12M @0x200000 + 224M UBI`) | `sysupgrade.bin` + `initramfs.itb` | 通用 `nand-ubi` 流程（保留原厂 `usercfg`/`parameter tags` 只读） |
 

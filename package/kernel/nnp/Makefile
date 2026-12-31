@@ -9,7 +9,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=nnp
 PKG_VERSION:=3.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -46,6 +46,8 @@ define Build/InstallDev
 	$(INSTALL_DIR) $(1)/usr/include/zte $(1)/usr/include/linux $(1)/usr/share/nnp
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/nnp_uapi.h $(1)/usr/include/zte/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/nnp_ext_api.h $(1)/usr/include/zte/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zx279133-lan.h $(1)/usr/include/zte/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zx279133-stats.h $(1)/usr/include/zte/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zte_pon_uapi.h $(1)/usr/include/zte/zte_pon.h
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zte_pon_uapi.h $(1)/usr/include/linux/zte_pon.h
 	if [ -f "$(PKG_SYMVERS_DIR)/nnp.symvers" ]; then $(INSTALL_DATA) "$(PKG_SYMVERS_DIR)/nnp.symvers" $(1)/usr/share/nnp/Module.symvers; fi

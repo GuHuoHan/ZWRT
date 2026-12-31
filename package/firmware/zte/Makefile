@@ -5,13 +5,14 @@
 # firmware files under files/nnp/ are licensed separately under
 # LicenseRef-ZWRT-NNP-Firmware (see LICENSE.nnp-firmware).
 # Ships the unified dual-chip (`zx279133` & `zx279132`) NNP runtime tree:
+#   `/lib/firmware/nnp/{LICENSE.nnp-firmware,SHA256SUMS}`
 #   `/lib/firmware/nnp/<chip>/{nnp.bin,nnp-eth.bin,SHA256SUMS}`
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nnp-firmware
 PKG_VERSION:=3.4.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=LicenseRef-ZWRT-NNP-Firmware
 PKG_LICENSE_FILES:=LICENSE.nnp-firmware
 
@@ -27,7 +28,8 @@ endef
 define Package/nnp-firmware/description
   Independently developed precompiled NNP runtime microcode binaries for
   kmod-nnp across ZX279133 and ZX279132
-  (/lib/firmware/nnp/<chip>/{nnp.bin,nnp-eth.bin,SHA256SUMS}),
+  (/lib/firmware/nnp/{LICENSE.nnp-firmware,SHA256SUMS} and
+  /lib/firmware/nnp/<chip>/{nnp.bin,nnp-eth.bin,SHA256SUMS}),
   loaded by the GPL-2.0-only kernel driver via request_firmware().
   Redistributed in binary form under LicenseRef-ZWRT-NNP-Firmware
   (see LICENSE.nnp-firmware).
@@ -42,10 +44,12 @@ define Build/Compile
 endef
 
 NNP_DIST_DIR:=$(CURDIR)/files/nnp
-PKG_FILE_DEPENDS:=$(NNP_DIST_DIR)
+PKG_FILE_DEPENDS:=$(NNP_DIST_DIR) $(CURDIR)/LICENSE.nnp-firmware
 
 define Package/nnp-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/nnp/zx279133 $(1)/lib/firmware/nnp/zx279132
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE.nnp-firmware $(1)/lib/firmware/nnp/
+	$(INSTALL_DATA) $(NNP_DIST_DIR)/SHA256SUMS $(1)/lib/firmware/nnp/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/nnp.bin $(1)/lib/firmware/nnp/zx279133/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/nnp-eth.bin $(1)/lib/firmware/nnp/zx279133/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/SHA256SUMS $(1)/lib/firmware/nnp/zx279133/

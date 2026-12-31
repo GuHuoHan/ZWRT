@@ -22,7 +22,15 @@ Signed-off-by: ZWRT <zwrt@fxfall.dev>
 ---
 --- a/drivers/net/phy/phylink.c
 +++ b/drivers/net/phy/phylink.c
-@@ -2935,6 +2935,26 @@
+@@ -90,6 +90,7 @@
+ 
+ 	struct sfp_bus *sfp_bus;
+ 	bool sfp_may_have_phy;
++	bool sfp_auto_rx_pause;
+ 	DECLARE_PHY_INTERFACE_MASK(sfp_interfaces);
+ 	__ETHTOOL_DECLARE_LINK_MODE_MASK(sfp_support);
+ 	u8 sfp_port;
+@@ -2935,6 +2936,26 @@
  	linkmode_copy(kset->link_modes.supported, pl->supported);
  
  	switch (pl->act_link_an_mode) {
@@ -49,7 +57,7 @@ Signed-off-by: ZWRT <zwrt@fxfall.dev>
  	case MLO_AN_FIXED:
  		/* We are using fixed settings. Report these as the
  		 * current link settings - and note that these also
-@@ -3034,11 +3054,39 @@
+@@ -3034,11 +3055,39 @@
  
  	/* FIXME: should we reject autoneg if phy/mac does not support it? */
  	switch (kset->base.autoneg) {
@@ -91,7 +99,7 @@ Signed-off-by: ZWRT <zwrt@fxfall.dev>
  				    pl->supported, false);
  		if (!c)
  			return -EINVAL;
-@@ -3056,6 +3104,7 @@
+@@ -3056,6 +3105,7 @@
  		config.speed = c->speed;
  		config.duplex = c->duplex;
  		break;
@@ -99,7 +107,15 @@ Signed-off-by: ZWRT <zwrt@fxfall.dev>
  
  	case AUTONEG_ENABLE:
  		/* If we have a fixed link, allow autonegotiation (since that
-@@ -3708,6 +3757,9 @@
+@@ -3251,6 +3301,7 @@
+ 			   (config->pause ^ pause_state) & MLO_PAUSE_TXRX_MASK);
+ 
+ 	config->pause = pause_state;
++	pl->sfp_auto_rx_pause = false;
+ 
+ 	/* Update our in-band advertisement, triggering a renegotiation if
+ 	 * the advertisement changed.
+@@ -3708,6 +3759,9 @@
  			     phy_modes(state->interface));
  	}
  
@@ -109,7 +125,64 @@ Signed-off-by: ZWRT <zwrt@fxfall.dev>
  	if (changed && !test_bit(PHYLINK_DISABLE_STOPPED,
  				 &pl->phylink_disable_state))
  		phylink_mac_initial_config(pl, false);
-@@ -3926,6 +3978,18 @@
+@@ -3770,6 +3824,7 @@
+ 	struct phylink_link_state config;
+ 	enum inband_type inband_type;
+ 	phy_interface_t interface;
++	bool auto_pause_changed = false;
+ 	int ret;
+ 
+ 	phylink_dbg(pl, "optical SFP: interfaces=[mac=%*pbl, sfp=%*pbl]\n",
+@@ -3849,9 +3904,32 @@
+ 		return ret;
+ 	}
+ 
++	/* Copper/multi-gig SFP+ modules without an accessible I2C PHY (e.g.
++	 * RTL8261N-based 10GBASE-T) run the host lane at a fixed rate such as
++	 * 10GBASE-R and emit IEEE 802.3x PAUSE frames for rate-matching when
++	 * the RJ45 side negotiates a lower speed (2.5G/1G/5G).
++	 */
++	if (!pl->phydev && inband_type == INBAND_NONE &&
++	    (pl->sfp_may_have_phy || pl->sfp_port == PORT_TP) &&
++	    (pl->config->mac_capabilities & MAC_SYM_PAUSE) &&
++	    (pl->config->mac_capabilities & MAC_ASYM_PAUSE)) {
++		mutex_lock(&pl->state_mutex);
++		if (pl->link_config.pause == MLO_PAUSE_AN) {
++			pl->link_config.pause = MLO_PAUSE_RX;
++			pl->sfp_auto_rx_pause = true;
++			auto_pause_changed = true;
++		}
++		mutex_unlock(&pl->state_mutex);
++		if (auto_pause_changed)
++			phylink_info(pl,
++				     "copper SFP without PHY (%s): enabling rx pause for rate matching\n",
++				     phy_modes(interface));
++	}
++
+ 	pl->link_port = pl->sfp_port;
+ 
+-	phylink_sfp_set_config(pl, pl->sfp_support, &config, false);
++	phylink_sfp_set_config(pl, pl->sfp_support, &config,
++			       auto_pause_changed);
+ 
+ 	return 0;
+ }
+@@ -3882,6 +3960,14 @@
+ 	struct phylink *pl = upstream;
+ 
+ 	phy_interface_zero(pl->sfp_interfaces);
++	pl->sfp_may_have_phy = false;
++	pl->sfp_port = PORT_OTHER;
++	if (pl->sfp_auto_rx_pause) {
++		mutex_lock(&pl->state_mutex);
++		pl->link_config.pause = MLO_PAUSE_AN;
++		pl->sfp_auto_rx_pause = false;
++		mutex_unlock(&pl->state_mutex);
++	}
+ }
+ 
+ static int phylink_sfp_module_start(void *upstream)
+@@ -3926,6 +4012,18 @@
  	struct phylink *pl = upstream;
  
  	ASSERT_RTNL();

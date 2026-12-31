@@ -16,17 +16,23 @@
 			/delete-node/ partition@5800000;
 
 			/*
-			 * Reclaimed firmware-slot1 (41 MiB) + firmware-slot2
-			 * (41 MiB) + Plugin (40 MiB) = 122 MiB contiguous span
-			 * (0x00600000..0x08000000):
-			 *  - kernel (16 MiB  @ 0x00600000): SR1010 stage-2
-			 *    U-Boot + AES-128-ECB(FIT) + 512B header (H_FS_SIZE=0)
-			 *  - ubi    (106 MiB @ 0x01600000): shared dynamic
+			 * Reclaimed 122 MiB contiguous span (0x00600000..0x08000000)
+			 * aligned with zwrt-uboot `zwrt-sr1010-1m`:
+			 *  - stage2 (1.5 MiB @ 0x00600000, read-only): stage-2 boot
+			 *    chain protected from mtd/sysupgrade writes
+			 *  - kernel (14.5 MiB @ 0x00780000): raw FIT kernel image
+			 *  - ubi    (106 MiB  @ 0x01600000): shared dynamic
 			 *    ubi0:rootfs (SquashFS) + ubi0:rootfs_data (UBIFS)
 			 */
 			partition@600000 {
+				label = "stage2";
+				reg = <0x00600000 0x00180000>;
+				read-only;
+			};
+
+			partition@780000 {
 				label = "kernel";
-				reg = <0x00600000 0x01000000>;
+				reg = <0x00780000 0x00e80000>;
 			};
 
 			partition@1600000 {

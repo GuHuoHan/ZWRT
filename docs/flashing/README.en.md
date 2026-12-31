@@ -51,7 +51,7 @@ This directory covers **UART-TTL safety precautions, the five bootloader/partiti
 | **ZTE ZXHN F7005MV3** *(CMCC)* | `zte_f7005mv3` | <kbd>🟢 Verified</kbd> | `nand-ubi` env-switch (`16M + 233M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7005mv3.md](ttl-flash-f7005mv3.md) |
 | **ZTE ZXHN F7005TV3** *(CT `vid=4`)* | `zte_f7005tv3` | <kbd>🟢 Verified</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7005tv3.md](ttl-flash-f7005tv3.md) |
 | **ZTE ZXHN F7015MV3** *(CMCC `vid=2`)* | `zte_f7015mv3` | <kbd>🔵 Testing</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | Sister flow: [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) (verify `/proc/mtd`) |
-| **ZTE ZXHN F7015TV3** *(CT `vid=1`)* | `zte_f7015tv3` | <kbd>🟡 Partial</kbd> | `nand-ubi` env-switch (`16M @0x900000 + 230M UBI`, 4M RO `parameter tags`) | `sysupgrade.bin` + `initramfs.itb` | Standard `nand-ubi` flow (**kernel at `0x900000`, back up first**) |
+| **ZTE ZXHN F7015TV3** *(CT `vid=1`)* | `zte_f7015tv3` | <kbd>🟡 Partial</kbd> | `nand-ubi` env-switch (`16M @0x900000 + 230M UBI`, 4M RO `parameter tags`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7015tv3.md](ttl-flash-f7015tv3.md) (no-TTL guide, **kernel at `0x900000`**) |
 | **ZTE ZXHN F7015UV3b** *(CU `vid=80`)* | `zte_f7015uv3b` | <kbd>🔵 Testing</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **STAR SG651H** | `star_sg651h` | <kbd>🟢 Verified</kbd> | `nand-ubi` (`12M @0x200000 + 224M UBI`) | `sysupgrade.bin` + `initramfs.itb` | Standard `nand-ubi` flow (keeps OEM `usercfg`/`parameter tags` RO) |
 

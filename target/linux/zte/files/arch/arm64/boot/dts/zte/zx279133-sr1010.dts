@@ -168,6 +168,8 @@
 	nvmem-cell-names = "mac-address";
 	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
 	memory-region-names = "bmu", "se-hash", "idm";
+	zte,primary-xmac = <1>;
+	zte,primary-hw-port = <6>;
 	phy-handle = <&zx279051>;
 	status = "okay";
 
@@ -175,8 +177,7 @@
 		compatible = "zte,zx279133-lan-conduit";
 		/*
 		 * No address of its own: the conduit, the switch ports and the
-		 * bridge keep the WAN address, as the factory firmware does
-		 * (br0, eth0..4 and nbif0 share one MAC there). The hardware writes
+		 * bridge share the WAN MAC address. The hardware writes
 		 * a single source MAC into routed frames, the CPU/WAN MAC of its
 		 * WANID table, and the flow offload refuses a WAN-to-LAN flow
 		 * whose source MAC is another one, so a separate LAN address left
@@ -322,9 +323,9 @@
 			};
 
 			/*
-			 * Vendor configuration partition stays read-only so vendor
-			 * firmware preserves its settings; OpenWrt overlay lives in
-			 * Plugin/.owrt via /etc/fstools-shared-overlay.
+			 * Device configuration partition stays read-only to preserve
+			 * board parameters; OpenWrt overlay lives in Plugin/.owrt via
+			 * /etc/fstools-shared-overlay.
 			 */
 			partition@200000 {
 				label = "usercfg";

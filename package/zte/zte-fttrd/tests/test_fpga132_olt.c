@@ -5,12 +5,12 @@
  *      -I../src test_fpga132_olt.c ../src/loid_auth.c ../src/zx201_dba.c
  *
  * Verifies:
- *  1. OEM 16-byte struct fpga132_kreq + 7-byte READ (0x35) & 7-byte WRITE (0x36)
+ *  1. 16-byte struct fpga132_kreq + 7-byte READ (0x35) & 7-byte WRITE (0x36)
  *     byte-exact SPI framing (including 7th trailing latch clock byte = 0x00)
  *     and strict 15-bit 0x0000..0x4eff address bound (-EACCES on > 0x4eff / 25-bit).
  *  2. Quiet STANDBY when bitstream is missing and hot STANDBY -> READY activation
  *     via fpga132_olt_poll_standby() once sysfs fpga_state becomes "ready".
- *  3. Full OEM Get_Chip_Name() == 2 hardware initialization sequence:
+ *  3. Full ZX279132 FPGA OLT (native 1.244G CDR) hardware initialization sequence:
  *     - Fail-closed 0x4400 = 0x00000005 before MAC reset release
  *     - Mod 1 ETH_WRAP (0x0102..0x0106) + Mod 3 0x0807 == 0x00000003 (gii_cfg)
  *     - Mod 4 URSM (0x2009=0x11, 0x2313=1) + Mod 5 GREG/GURX/GDTX/TDMDBA
@@ -43,6 +43,7 @@
 #define FPGA132_DBA_GUARD "test_fpga132.dba-hw.arming"
 
 static int sim_open(const char *path, int flags, ...);
+static int sim_access(const char *path, int mode);
 static int sim_close(int fd);
 static int sim_ioctl(int fd, unsigned long cmd, ...);
 static int sim_usleep(unsigned int us);
@@ -51,6 +52,7 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags);
 static ssize_t sim_recv(int fd, void *buf, size_t n, int flags);
 
 #define open sim_open
+#define access sim_access
 #define close sim_close
 #define ioctl sim_ioctl
 #define usleep sim_usleep
@@ -60,6 +62,7 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags);
 #include "../src/fpga132_olt.c"
 #include "../src/omci_olt.c"
 #undef open
+#undef access
 #undef close
 #undef ioctl
 #undef usleep
@@ -93,6 +96,9 @@ static uint32_t sim_last_lease_ms;
 static unsigned int sim_lease_calls;
 static uint32_t sim_last_datapath_mask;
 static unsigned int sim_relight_sched;
+static const char *sim_led_path;
+static bool sim_led_auto;
+static bool sim_muted;
 
 static struct {
 	bool here;
@@ -106,6 +112,10 @@ static struct {
 
 static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
+static int rx_error;
+static bool rx_short;
+static int tx_error;
+static bool tx_short;
 
 static void put_le32_bytes(uint32_t *dst_le, uint32_t val)
 {
@@ -136,7 +146,7 @@ static void cleanup_sysfs_dir(void)
 {
 	static const char * const files[] = {
 		"olt_type", "fpga_state", "fpga_vendor",
-		"fpga_version", "fpga_uid", "fpga_temp_mc", NULL
+		"fpga_version", "fpga_uid", "fpga_temp_mc", "brightness", NULL
 	};
 	char path[256];
 
@@ -160,10 +170,24 @@ static int sim_open(const char *path, int flags, ...)
 	}
 	/* Disallow touching real host /sys/class/leds during unit tests */
 	if (strncmp(path, "/sys/class/leds/", 16) == 0) {
+		if (sim_led_path && !strcmp(path, sim_led_path))
+			return open(TEST_SYSFS_DIR "/brightness", flags);
 		errno = ENOENT;
 		return -1;
 	}
 	return open(path, flags);
+}
+
+static int sim_access(const char *path, int mode)
+{
+	if (!strcmp(path, "/var/run/zte-leds-muted"))
+		return sim_muted ? 0 : -1;
+	return access(path, mode);
+}
+
+bool fttr_g301_auto_olt_led(void)
+{
+	return sim_led_auto;
 }
 
 static int sim_close(int fd)
@@ -415,6 +439,12 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	(void)fd;
 	(void)flags;
 	assert(n == sizeof(f));
+	if (tx_error) {
+		errno = tx_error;
+		return -1;
+	}
+	if (tx_short)
+		return (ssize_t)n - 1;
 	memcpy(&f, buf, n);
 	if (!slave.here || slave.st != 5U || ntohs(f.gem_be) != slave.id)
 		return (ssize_t)n;
@@ -446,6 +476,16 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags)
 {
 	(void)fd;
 	(void)flags;
+	if (rx_error) {
+		errno = rx_error;
+		rx_error = 0;
+		return -1;
+	}
+	if (rx_short) {
+		rx_short = false;
+		memset(buf, 0, n - 1);
+		return (ssize_t)n - 1;
+	}
 	if (!rxn) {
 		errno = EAGAIN;
 		return -1;
@@ -520,6 +560,10 @@ static void reset_sim_hw(void)
 	wlog_n = 0;
 	rlog_n = 0;
 	rxn = 0;
+	rx_error = 0;
+	rx_short = false;
+	tx_error = 0;
+	tx_short = false;
 	sim_periph_ready = true;
 	sim_lease_expire_next = false;
 	sim_last_lease_ms = 0;
@@ -536,7 +580,7 @@ static void reset_sim_hw(void)
 	ctx.host_mac[4] = 0x44;
 	ctx.host_mac[5] = 0x55;
 
-	/* Seed OEM G7615/G100 FPGA readiness & telemetry registers */
+	/* Seed ZX279132 FPGA readiness & telemetry registers */
 	regs[FPGA132_REG_VERSION_DATA] = 0x23091501U;
 	regs[FPGA132_REG_INIT_STA] = 0x00000017U;
 	regs[FPGA132_REG_GPON_INIT_DONE] = 0x00000001U;
@@ -618,7 +662,7 @@ static void test_standby_and_hot_activation(void)
 	assert(strcmp(ctx.fpga_uid_str, "1320a5a55a5a07610100cafe") == 0);
 	assert(ctx.fpga_temp_valid);
 
-	/* Verify critical OEM 132 FPGA registers written during hw_init */
+	/* Verify critical ZX279132 FPGA registers written during hw_init */
 	assert(wlog[0].reg == FPGA132_REG_DTX_TX_CFG &&
 	       wlog[0].val == FPGA132_DTX_LASER_OFF_SAFE);
 	assert(regs[FPGA132_REG_GII_CFG] == FPGA132_GII_CFG_TX_RX_EN);
@@ -669,6 +713,119 @@ static void test_laser_lease_and_shutoff(void)
 	assert(fpga132_olt_is_laser_dark(&ctx, NULL));
 }
 
+static void test_omci_rx_counters(void)
+{
+	const struct fttr_omci_rx *rx = &ctx.omci_rx;
+	struct fttr_onu *o = &ctx.onus[0];
+	struct zx201_omci_frame reset;
+
+	reset_sim_hw();
+	o->present = o->online = true;
+	o->state = ONU_STATE_O5_OPERATION;
+	o->auth_state = FTTR_AUTH_OPEN;
+	ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+	slave.here = true;
+	slave.st = 5U;
+	assert(omci_olt_provision_onu(&ctx, o) == 0);
+	assert(rxn == 1U && o->prov_phase == OMCI_PROV_RESET);
+	reset = rxq[0];
+	slave.here = false; /* no further replies from the simulator */
+
+	/* A mixed batch on ETH_P_ALL. Only a late reply passes the filters. */
+	rx_error = EINTR;
+	rx_short = true;
+	rxn = 8U;
+	for (unsigned int i = 0; i < rxn; i++)
+		rxq[i] = reset;
+	rxq[0].tpid_be = htons(0x86ddU);
+	rxq[1].dev_id = 0U;
+	rxq[2].trailer_len_be = 0U;
+	rxq[3].msg_type = OMCI_ACT_MIB_RESET; /* our request */
+	rxq[4].msg_type = 0x10U; /* autonomous notification */
+	rxq[5].gem_be = htons(FTTR_MAX_ONUS);
+	rxq[6].gem_be = htons(1U); /* absent ONU */
+	rxq[7].tc_id_be ^= htons(1U);
+	omci_olt_handle_rx(&ctx);
+	assert(!rxn && !rx->socket_errors && rx->socket_frames == 9U);
+	assert(rx->short_frames == 1U && rx->other_tpid == 1U && rx->bad_format == 2U);
+	assert(rx->non_response == 2U && rx->unknown_gem == 2U);
+	assert(rx->responses == 1U && !rx->provision_matches);
+	assert(o->prov_phase == OMCI_PROV_RESET);
+
+	/* A Reset reply can be followed by an Upload timeout at 0/0. */
+	rxq[rxn++] = reset;
+	omci_olt_handle_rx(&ctx);
+	assert(o->prov_phase == OMCI_PROV_UPLOAD);
+	for (unsigned int i = 0; i <= OMCI_RESENDS; i++) {
+		sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
+		(void)omci_olt_provision_tick(&ctx);
+	}
+	assert(o->prov_phase == OMCI_PROV_CONFIG && !o->prov_total);
+	rx_error = EIO;
+	omci_olt_handle_rx(&ctx);
+	assert(rx->socket_errors == 1U && rx->socket_frames == 10U);
+	assert(rx->responses == 2U && rx->provision_matches == 1U);
+}
+
+static void test_omci_tx_counters(void)
+{
+	const struct fttr_omci_tx *tx = &ctx.omci_tx;
+	struct fttr_onu *o = &ctx.onus[0];
+	const unsigned int errors[] = { 0, EAGAIN, EBADF, EIO };
+
+	for (unsigned int i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		unsigned int err = errors[i];
+		uint16_t tid, seq;
+
+		reset_sim_hw();
+		o->present = o->online = true;
+		o->state = ONU_STATE_O5_OPERATION;
+		o->auth_state = FTTR_AUTH_OPEN;
+		ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+		if (err == EBADF)
+			ctx.omci_sock = -1;
+		tx_error = err == EAGAIN ? EAGAIN : 0;
+		tx_short = err == EIO;
+		assert(!tx->provision_attempts && !tx->provision_errors && !tx->last_errno);
+
+		/* All attempts use the same timer. Only a sent Reset can time out. */
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		tid = o->prov_tid;
+		seq = ctx.omci_tid_seq;
+		for (unsigned int j = 0; j <= OMCI_RESENDS; j++) {
+			assert(o->prov_tid == tid && ctx.omci_tid_seq == seq);
+			assert(o->prov_phase == OMCI_PROV_RESET);
+			assert(o->prov_resends == j && o->prov_sent == (err ? 0U : j + 1U));
+			assert(tx->provision_attempts == j + 1U);
+			assert(tx->provision_errors == (err ? j + 1U : 0U));
+			assert(tx->last_errno == err);
+			sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
+			assert(omci_olt_provision_tick(&ctx) == (j < OMCI_RESENDS));
+		}
+		assert(o->prov_phase == OMCI_PROV_IDLE && o->omci_timeouts == (err ? 0U : 1U));
+		assert(!ctx.omci_rx.socket_errors && !ctx.omci_rx.socket_frames);
+
+		/* Polls are independent, and a successful new run keeps the totals. */
+		o->telemetry_turn = 1U;
+		assert(omci_olt_poll_onu_telemetry(&ctx, o) == -(int)err);
+		assert(o->sync_unanswered == (err ? 0U : 1U));
+		assert(tx->provision_attempts == OMCI_RESENDS + 1U);
+		ctx.omci_sock = 9;
+		tx_error = 0;
+		tx_short = false;
+		slave.here = true;
+		slave.st = 5U;
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		assert(rxn == 1U);
+		slave.here = false;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_phase == OMCI_PROV_UPLOAD && ctx.omci_rx.provision_matches == 1U);
+		assert(tx->provision_attempts == OMCI_RESENDS + 3U);
+		assert(tx->provision_errors == (err ? OMCI_RESENDS + 1U : 0U));
+		assert(tx->last_errno == err);
+	}
+}
+
 static void run_daemon_loop(int steps)
 {
 	for (int s = 0; s < steps; s++) {
@@ -679,6 +836,50 @@ static void run_daemon_loop(int steps)
 		(void)fpga132_olt_poll_ploam_and_ranging(&ctx);
 		omci_olt_handle_rx(&ctx);
 	}
+}
+
+static void check_led(char expected)
+{
+	char value;
+	int fd;
+
+	fpga132_led_update(&ctx);
+	fd = open(TEST_SYSFS_DIR "/brightness", O_RDONLY);
+	assert(fd >= 0);
+	assert(read(fd, &value, 1) == 1);
+	close(fd);
+	assert(value == expected);
+}
+
+static void test_online_leds(void)
+{
+	/* G301: function = "olt" without a color. Don't claim a manual LED. */
+	sim_led_path = "/sys/class/leds/:olt/brightness";
+	write_host_file("brightness", "?");
+	check_led('?');
+	sim_led_auto = true;
+	check_led('1');
+	sim_muted = true;
+	check_led('0');
+	sim_muted = false;
+	check_led('1');
+	ctx.onus[0].online = false;
+	check_led('0');
+	ctx.onus[0].online = true;
+	check_led('1');
+	ctx.laser_on = false;
+	check_led('0');
+	ctx.laser_on = true;
+
+	sim_led_auto = false;
+	sim_led_path = "/sys/class/leds/green:olt/brightness";
+	check_led('1');
+	sim_muted = true;
+	check_led('0');
+	sim_muted = false;
+	sim_led_path = "/sys/class/leds/green:fttr/brightness";
+	check_led('1');
+	sim_led_path = NULL;
 }
 
 static void test_ranging_loid_omci_stats_and_hwdba(void)
@@ -721,6 +922,7 @@ static void test_ranging_loid_omci_stats_and_hwdba(void)
 	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
 	assert(slave.ranged_eqd == ctx.onus[0].eqd_bits);
 	assert(sim_last_datapath_mask == 0x00000001U);
+	test_online_leds();
 	/* OMCC GEM 0 -> CPU (2), Data GEM 0x100 -> GE/NPU (1) */
 	assert(ursm_gem_dest[0] == 2U);
 	assert(ursm_gem_dest[0x100] == 1U);
@@ -779,6 +981,8 @@ int main(void)
 	test_spi_7b_framing_and_bounds();
 	test_standby_and_hot_activation();
 	test_laser_lease_and_shutoff();
+	test_omci_rx_counters();
+	test_omci_tx_counters();
 	test_ranging_loid_omci_stats_and_hwdba();
 	cleanup_sysfs_dir();
 	printf("test_fpga132_olt: all passed\n");

@@ -2,7 +2,7 @@
 /*
  * ZTE ZXSLC SR7420 (问天 BE7200 MAX)
  *
- *   - 1 GiB RAM, 256 MiB SPI-NAND with the vendor dual-slot layout
+ *   - 1 GiB RAM, 256 MiB SPI-NAND with dual-slot partition layout
  *   - RTL8372N switch (4x 2.5G PHY, XMAC0)
  *   - 10G SFP+ on XMAC1 (PON SerDes + XPCS1)
  *   - two QCN6224 Wi-Fi 7 cards on the SoC PCIe controllers, WSI-grouped
@@ -130,9 +130,8 @@
 
 	soc {
 		/*
-		 * Factory product_vid=25 (0x19), U-Boot "vid=25-SR7420";
-		 * collected from the vendor boot log and the tags partition.
-		 * The vendor firmware does not expose a version string here.
+		 * Board product_vid=25 (0x19), U-Boot "vid=25-SR7420" from the
+		 * tags partition; no version string property is populated here.
 		 */
 		bdinfo@0 {
 			compatible = "zxic,zx279133-board", "zxic,zx-board";
@@ -183,6 +182,8 @@
 	phys = <&pon_serdes>, <&uni_serdes 0>;
 	phy-names = "serdes", "lan-serdes";
 	pcs-handle = <&xpcs1>;
+	zte,primary-xmac = <1>;
+	zte,primary-hw-port = <6>;
 	phy-mode = "10gbase-r";
 	managed = "in-band-status";
 	label = "eth4";
@@ -245,10 +246,9 @@
 };
 
 /*
- * SFP power/enable pins, matching the factory sfp.ko initial state
- * (ZTE global GPIO 31 = gpio1 15 = TX_DISABLE low, 32 = gpio2 0 = SFP
- * power enable high).  Without these hogs the module stays powered off
- * when no sff,sfp node drives the lines.
+ * SFP power/enable pins default state (ZTE global GPIO 31 = gpio1 15 =
+ * TX_DISABLE low, 32 = gpio2 0 = SFP power enable high).  Without these hogs
+ * the module stays powered off when no sff,sfp node drives the lines.
  */
 &gpio1 {
 	sfp-tx-hog {
@@ -269,12 +269,11 @@
 };
 
 /*
- * 前面板状态 LED（原厂 ledkey 平台数据里的 "RED"/"WHITE"）：
- *   RED   = ZTE 全局 GPIO 27 = gpio1 11 = p4-8
- *   WHITE = ZTE 全局 GPIO 17 = gpio1  1 = p1-1
- * 两者都是低电平点亮。原厂 zte_gpio_init() 把 RED 设为输出低（开机亮）、
- * WHITE 设为输出高（灭），随后 cspd 在系统就绪后切到 WHITE 常亮。
- * ZWRT 之前没有任何节点 claim 这两根线，所以前面板状态灯一直不亮。
+ * Front-panel status LEDs ("RED"/"WHITE"):
+ *   RED   = ZTE global GPIO 27 = gpio1 11 = p4-8
+ *   WHITE = ZTE global GPIO 17 = gpio1  1 = p1-1
+ * Both are active-low; keep RED asserted at boot until userspace switches to
+ * WHITE once the system is ready.
  */
 / {
 	leds {
@@ -299,15 +298,11 @@
 };
 
 /*
- * 前面板物理按键（原厂 ledkey 平台表 pdt_key_config / pdt_key_name）：
- *   reset = ZTE 全局 GPIO 0  = gpio0 0   (id 2, "reset")
- *   wps   = ZTE 全局 GPIO 13 = gpio0 13  (id 1, "wps")
- * ZTE 全局 GPIO 号 = bank * 16 + bit（原厂 zte_gpio_get/set_value 按
- * gpio >> 4 选 bank、gpio & 0xf 选 bit），因此全局 0/13 就是 gpio0 的
- * line 0/13。原厂 GetKeyGpio() 对 zte_gpio_get_value() 取反（读到 0 才
- * 返回按下），所以两颗按键均为低电平有效；gpio-keys 默认按双沿触发，
- * 按下和松开都会上报。原厂 ledkey 的定时扫描同样同时检测按下/松开，
- * 长按行为由用户态处理（procd 的 /etc/rc.button/reset 等）。
+ * Front-panel physical buttons:
+ *   reset = ZTE global GPIO 0  = gpio0 0  (active-low)
+ *   wps   = ZTE global GPIO 13 = gpio0 13 (active-low)
+ * Global GPIO index = bank * 16 + bit (bank = gpio >> 4, bit = gpio & 0xf);
+ * gpio-keys reports press/release edges and procd handles long-press actions.
  */
 / {
 	keys {
@@ -346,8 +341,7 @@
 
 /*
  * i2c1 (p0-8/p0-9) shares pads with PWM1.  SR7420 does not route PWM1 to the
- * CPU rail (the stock firmware also leaves pwm@14f10000 disabled and its
- * pwm-regulator never probes), so keep PWM off and leave the CPU rail at the
+ * CPU rail (pwm@14f10000 remains disabled with no pwm-regulator), so keep PWM off and leave the CPU rail at the
  * bootloader voltage.  Keep the upstream OPP table for frequency scaling;
  * without cpu-supply cpufreq-dt only changes the CPU PLL and never touches a
  * regulator.
@@ -372,7 +366,7 @@
 
 /*
  * Keep the upstream OPP table and its voltage values; cpufreq-dt only scales
- * the CPU PLL because there is no cpu-supply.  The non-vendor 1.4 GHz entry
+ * the CPU PLL because there is no cpu-supply.  The 1.4 GHz OPP entry
  * is removed: on this board's fixed ~0.88 V rail it is not stable (1.4 GHz
  * test panicked, while 1.3 GHz is stable under load).
  */
@@ -398,7 +392,7 @@
 	status = "okay";
 
 	/*
-	 * PY32F030 RGB LED MCU.  The factory firmware bit-bangs I2C over
+	 * PY32F030 RGB LED MCU driven via GPIO-bitbanged I2C over
 	 * p0-6/p0-7 (ZTE global GPIO 7/8) and writes 8-byte frames:
 	 *   [LedMode][R][G][B][brightness][speed][0][0]
 	 * (see target/linux/zte/patches-7.3/437-leds-zx279133-ledboard.patch)
@@ -472,14 +466,14 @@
 		wifi@0,0 {
 			compatible = "pci17cb,1109";
 			reg = <0x10000 0 0 0 0>;
-			/* Vendor: 0000:01:00.0 is the 5GHz card (bdwlan.b02). */
+			/* 0000:01:00.0 is the 5GHz radio (bdwlan.b02). */
 			qcom,ath12k-board-id = <2>;
 			/* Single-MAC AMSS image: only one WMI control endpoint
 			 * exists, so tell ath12k not to open the MAC1 one.
 			 */
 			qcom,ath12k-single-mac;
-			/* Vendor uses a single-MAC AMSS image with WSI grouping
-			 * so both cards form one MLD (mld-phy0).  The WSI graph
+			/* Single-MAC AMSS image with WSI grouping so both
+			 * cards form one MLD (mld-phy0).  The WSI graph
 			 * below makes ath12k_core_get_wsi_info() collect both
 			 * wifi nodes into the same hw group (num_devices=2).
 			 */
@@ -538,7 +532,7 @@
 		wifi@0,0 {
 			compatible = "pci17cb,1109";
 			reg = <0x10000 0 0 0 0>;
-			/* Vendor: 0001:01:00.0 is the 2.4GHz card (bdwlan.b01). */
+			/* 0001:01:00.0 is the 2.4GHz radio (bdwlan.b01). */
 			qcom,ath12k-board-id = <1>;
 			qcom,ath12k-2ghz-cca-threshold = <(-30)>;
 			qcom,ath12k-single-mac;
@@ -580,7 +574,7 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-			/* Offsets follow the factory /sys/class/mtd layout. */
+			/* Partition offsets follow the on-flash MTD layout. */
 			partition@0 {
 				label = "bootloader";
 				reg = <0x000000 0x100000>;
@@ -611,13 +605,13 @@
 				read-only;
 			};
 
-			/* Slot A: factory kernel1 + rootfs1 (61 MiB used). */
+			/* Slot A: kernel1 + rootfs1 (61 MiB used). */
 			partition@800000 {
 				label = "firmware-slot1";
 				reg = <0x800000 0x5000000>;
 			};
 
-			/* Slot B: factory kernel2/rootfs2. */
+			/* Slot B: kernel2 + rootfs2. */
 			partition@5800000 {
 				label = "firmware-slot2";
 				reg = <0x5800000 0x5000000>;
@@ -627,7 +621,7 @@
 			 * The squashfs rootfs inside slot2.  It deliberately
 			 * overlaps firmware-slot2: mtd7 starts right after the
 			 * padded kernel FIT (slot base + 0x1000000) and ends at
-			 * the fixed vendor header block, so the kernel can mount
+			 * the fixed slot trailer block, so the kernel can mount
 			 * it read-only without touching the slot layout.
 			 */
 			partition@6800000 {
@@ -657,7 +651,7 @@
 			/*
 			 * U-Boot environment (0x80000..0x100000, also part of the
 			 * "bootloader" partition above).  Kept last in the table so
-			 * the factory mtd numbering stays unchanged; writable so
+			 * the preceding mtd numbering stays unchanged; writable so
 			 * fw_setenv can clear the U-Boot boot-attempt counter.
 			 */
 			partition@80000 {

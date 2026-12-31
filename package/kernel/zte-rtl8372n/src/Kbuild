@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += zx279133-lan-conduit.o zx279133-rtl8372n.o
+
+ccflags-y += -I$(src)/include
+ifneq ($(ZTE_NPU_INC),)
+ccflags-y += -I$(ZTE_NPU_INC)
+endif

@@ -227,7 +227,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	help
 +	  Enable the internal Uni SerDes PHY used by the ZX279133 XMAC0 LAN
 +	  CPU uplink. The driver supports the USXGMII and 10GBASE-R consumer
-+	  modes that use the recovered 10G serial profile. It controls the
++	  modes that use the 10G serial profile. It controls the
 +	  peripheral/reference clocks, local resets, and lock polling through
 +	  the Generic PHY framework.
 +
@@ -252,7 +252,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +obj-$(CONFIG_PHY_ZX279133_PON_SERDES) += phy-zx279133-pon-serdes.o
 --- /dev/null
 +++ b/drivers/phy/zte/phy-zx279133-pon-serdes.c
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,468 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -319,7 +319,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	bool powered;
 +};
 +
-+/* CPU133 mode 9 and mode 15 share this recovered 2.5GBASE-X profile. */
++/* 2.5GBASE-X 49-word SerDes profile (modes 9 and 15). */
 +static const u32 zx279133_pon_serdes_2500basex_profile[] = {
 +	0xe0000004, 0x4fa8c0a2, 0x013e8604, 0x1f51c8f3,
 +	0x00000044, 0x00194000, 0x0b080000, 0x00238220,
@@ -336,11 +336,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	0x00000000,
 +};
 +
-+/*
-+ * CPU133 Uni mode 7 (1G SGMII) maps to PON SerDes mode 8 through
-+ * uni_eth_mode_change(); this is the recovered 49-word mode-8 profile from
-+ * uni_mode_eth_1gbase_x_cfg().
-+ */
++/* 1G SGMII / 1000BASE-X 49-word SerDes profile (mode 8). */
 +static const u32 zx279133_pon_serdes_sgmii_profile[] = {
 +	0xe0000004, 0x4fa840a3, 0x013e860f, 0x0210c073,
 +	0x00000048, 0x00000000, 0x00ff8000, 0x00238620,
@@ -362,10 +358,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +static_assert(ARRAY_SIZE(zx279133_pon_serdes_sgmii_profile) ==
 +	      ZX279133_PON_SERDES_PROFILE_WORDS);
 +
-+/*
-+ * 10GBASE-R / 10G-EPON symmetric SerDes programming (10.3125 GBd),
-+ * recovered from zx279133-pon.c zx279133_pon_10gepon_sym_profile[].
-+ */
++/* 10GBASE-R / 10G-EPON symmetric 49-word SerDes profile (10.3125 GBd). */
 +static const u32 zx279133_pon_serdes_10gbase_r_profile[] = {
 +	0xe0000004, 0x50a840a3, 0x013e8687, 0x0210c073,
 +	0x00000048, 0x00000000, 0x00ff8000, 0x00238020,
@@ -730,13 +723,13 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,820 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 internal Uni SerDes PHY.
 + *
 + * The SR1010 LAN CPU uplink uses XMAC0 work mode 5: Uni SerDes mode 1
-+ * (the vendor 10G Ethernet profile) followed by XPCS0 USXGMII mode 0.
++ * (the 10G Ethernet profile) followed by XPCS0 USXGMII mode 0.
 + * This provider owns only the internal Uni SerDes block; XMAC0/XPCS0 and
 + * the RTL8372N switch are separate consumers.
 + */
@@ -753,6 +746,8 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +#include <linux/phy/phy.h>
 +#include <linux/platform_device.h>
 +#include <linux/reset.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
 +
 +#define ZX279133_UNI_SERDES_PROFILE_WORDS	49
 +#define ZX279133_UNI_SERDES_MODE_CTRL		0x54
@@ -773,6 +768,18 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +#define ZX279132_UNI_SERDES_LANE_STRIDE		0x200
 +#define ZX279132_UNI_SERDES_CFG0		0x00
 +#define ZX279132_UNI_SERDES_CFG0_EN		BIT(12)
++#define ZX279132_UNI_SERDES_TX_EQ_WORD		3
++#define ZX279132_UNI_SERDES_TX_EQ_REG		0x0c
++#define ZX279132_UNI_SERDES_TX_EQ_DE_MASK	GENMASK(14, 10)
++#define ZX279132_UNI_SERDES_TX_EQ_PRE_MASK	GENMASK(4, 0)
++#define ZX279132_UNI_SERDES_TX_EQ_MAX		31U
++/*
++ * Lane 1 10GBASE-R TX EQ word (+0x20c): default de-emphasis (de=12, pre=0 -> 0x047bb080)
++ * replaces the lane-0 default value 0x047ba080 (de=8, pre=0), which sits on
++ * the lower eye cliff behind G100's HD3SS3212 10G mux + passive copper DAC
++ * (~8e-8 random BER / peer FCS errors).
++ */
++#define ZX279132_UNI_SERDES_LANE1_10G_TX_EQ_VAL	0x047bb080U
 +#define ZX279132_UNI_SERDES_LANE1_REG58_VAL	0x08b80050U
 +/*
 + * Lane 1 10GBASE-R RX word (+0x258): with the 0x08b80050/0x28b80050 default
@@ -804,6 +811,9 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	u32 lane;
 +	bool mode_changed;
 +	bool powered;
++	bool tx_eq_override;
++	u8 tx_eq_de;
++	u8 tx_eq_pre;
 +};
 +
 +struct zx279133_uni_serdes {
@@ -842,7 +852,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +		      ZX279132_UNI_SERDES_LANE0_EN_MASK;
 +}
 +
-+/* Vendor uni_mode_eth_10gbase_r_cfg(), used for Uni mode 1. */
++/* 10GBASE-R 49-word Uni SerDes profile (mode 1). */
 +static const u32 zx279133_uni_10g_profile[] = {
 +	0xe0000004, 0x50a840a3, 0x013e8687, 0x0210c073,
 +	0x00000048, 0x00000000, 0x00ff8000, 0x00238020,
@@ -1028,6 +1038,20 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +		/* Preserve factory analog calibration word (+0x228) on ZX279132. */
 +		if (priv->is_zx279132 && i == 10)
 +			continue;
++
++		if (priv->is_zx279132 && i == ZX279132_UNI_SERDES_TX_EQ_WORD) {
++			if (l->tx_eq_override) {
++				val &= ~(ZX279132_UNI_SERDES_TX_EQ_DE_MASK |
++					 ZX279132_UNI_SERDES_TX_EQ_PRE_MASK);
++				val |= FIELD_PREP(ZX279132_UNI_SERDES_TX_EQ_DE_MASK,
++						  l->tx_eq_de) |
++				       FIELD_PREP(ZX279132_UNI_SERDES_TX_EQ_PRE_MASK,
++						  l->tx_eq_pre);
++			} else if (l->lane == 1 &&
++				   l->interface == PHY_INTERFACE_MODE_10GBASER) {
++				val = ZX279132_UNI_SERDES_LANE1_10G_TX_EQ_VAL;
++			}
++		}
 +
 +		/*
 +		 * Lane 1 keeps offset +0x258 at 0x08b80050 (whereas lane 0
@@ -1280,6 +1304,145 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	return priv->lanes[lane].phy;
 +}
 +
++static u32 zx279132_uni_default_tx_eq(const struct zx279133_uni_serdes_lane *l)
++{
++	if (l->lane == 1 && l->interface == PHY_INTERFACE_MODE_10GBASER)
++		return ZX279132_UNI_SERDES_LANE1_10G_TX_EQ_VAL;
++
++	return zx279132_uni_10g_profile[ZX279132_UNI_SERDES_TX_EQ_WORD];
++}
++
++static ssize_t tx_eq_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct zx279133_uni_serdes *priv = dev_get_drvdata(dev);
++	unsigned int lane;
++	int len = 0;
++
++	if (!priv->is_zx279132)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&priv->lock);
++	for (lane = 0; lane < ARRAY_SIZE(priv->lanes); lane++) {
++		const struct zx279133_uni_serdes_lane *l = &priv->lanes[lane];
++		const char *mode_name = l->interface == PHY_INTERFACE_MODE_NA ?
++					"none" : phy_modes(l->interface);
++		u32 val, de, pre;
++
++		if (l->powered) {
++			u32 base_off = zx279132_uni_lane_off(lane);
++
++			val = readl(priv->serdes + base_off +
++				    ZX279132_UNI_SERDES_TX_EQ_REG);
++			de = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_DE_MASK, val);
++			pre = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_PRE_MASK, val);
++			len += sysfs_emit_at(buf, len,
++					     "lane%u: powered=1 mode=%s reg=0x%08x de=%u pre=%u override=%u\n",
++					     lane, mode_name,
++					     val, de, pre,
++					     l->tx_eq_override ? 1U : 0U);
++		} else {
++			if (l->tx_eq_override) {
++				de = l->tx_eq_de;
++				pre = l->tx_eq_pre;
++			} else {
++				val = zx279132_uni_default_tx_eq(l);
++				de = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_DE_MASK, val);
++				pre = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_PRE_MASK, val);
++			}
++			len += sysfs_emit_at(buf, len,
++					     "lane%u: powered=0 mode=%s reg=unpowered de=%u pre=%u override=%u\n",
++					     lane, mode_name,
++					     de, pre,
++					     l->tx_eq_override ? 1U : 0U);
++		}
++	}
++	mutex_unlock(&priv->lock);
++
++	return len;
++}
++
++static ssize_t tx_eq_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct zx279133_uni_serdes *priv = dev_get_drvdata(dev);
++	struct zx279133_uni_serdes_lane *l;
++	unsigned int lane, de = 0, pre = 0;
++	bool reset_auto = false;
++	char t0[16], t1[16], t2[16];
++	char extra;
++	int n, ret;
++
++	if (!priv->is_zx279132)
++		return -EOPNOTSUPP;
++
++	n = sscanf(buf, "%15s %15s %15s %c", t0, t1, t2, &extra);
++	if (n == 3) {
++		ret = kstrtouint(t0, 10, &lane);
++		if (ret)
++			return ret;
++		ret = kstrtouint(t1, 10, &de);
++		if (ret)
++			return ret;
++		ret = kstrtouint(t2, 10, &pre);
++		if (ret)
++			return ret;
++		if (lane >= ARRAY_SIZE(priv->lanes) ||
++		    de > ZX279132_UNI_SERDES_TX_EQ_MAX ||
++		    pre > ZX279132_UNI_SERDES_TX_EQ_MAX)
++			return -EINVAL;
++	} else if (n == 2 && sysfs_streq(t1, "auto")) {
++		ret = kstrtouint(t0, 10, &lane);
++		if (ret)
++			return ret;
++		if (lane >= ARRAY_SIZE(priv->lanes))
++			return -EINVAL;
++		reset_auto = true;
++	} else {
++		return -EINVAL;
++	}
++
++	mutex_lock(&priv->lock);
++	l = &priv->lanes[lane];
++	if (reset_auto) {
++		u32 def_val = zx279132_uni_default_tx_eq(l);
++
++		l->tx_eq_override = false;
++		de = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_DE_MASK, def_val);
++		pre = FIELD_GET(ZX279132_UNI_SERDES_TX_EQ_PRE_MASK, def_val);
++	} else {
++		l->tx_eq_override = true;
++		l->tx_eq_de = (u8)de;
++		l->tx_eq_pre = (u8)pre;
++	}
++
++	if (l->powered) {
++		u32 reg_off = zx279132_uni_lane_off(lane) +
++			      ZX279132_UNI_SERDES_TX_EQ_REG;
++		u32 val = readl(priv->serdes + reg_off);
++
++		val &= ~(ZX279132_UNI_SERDES_TX_EQ_DE_MASK |
++			 ZX279132_UNI_SERDES_TX_EQ_PRE_MASK);
++		val |= FIELD_PREP(ZX279132_UNI_SERDES_TX_EQ_DE_MASK, de) |
++		       FIELD_PREP(ZX279132_UNI_SERDES_TX_EQ_PRE_MASK, pre);
++		writel(val, priv->serdes + reg_off);
++	}
++	mutex_unlock(&priv->lock);
++
++	return count;
++}
++
++static DEVICE_ATTR_RW(tx_eq);
++
++static struct attribute *zx279132_uni_serdes_attrs[] = {
++	&dev_attr_tx_eq.attr,
++	NULL,
++};
++
++static const struct attribute_group zx279132_uni_serdes_attr_group = {
++	.attrs = zx279132_uni_serdes_attrs,
++};
++
 +static void zx279133_uni_serdes_cleanup(void *data)
 +{
 +	struct zx279133_uni_serdes *priv = data;
@@ -1351,6 +1514,13 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +	ret = devm_add_action_or_reset(dev, zx279133_uni_serdes_cleanup, priv);
 +	if (ret)
 +		return ret;
++
++	if (priv->is_zx279132) {
++		ret = devm_device_add_group(dev,
++					    &zx279132_uni_serdes_attr_group);
++		if (ret)
++			return ret;
++	}
 +
 +	provider = devm_of_phy_provider_register(dev, zx279133_uni_serdes_xlate);
 +	return PTR_ERR_OR_ZERO(provider);

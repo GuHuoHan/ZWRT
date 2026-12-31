@@ -42,6 +42,7 @@
 #include "nnp_loader.h"
 #include "nnp_ctl_api.h"
 #include "nnp_pon.h"
+#include "zx279133-lan.h"
 
 /* 59-bit PPU instruction SRAM physical contract (FG-003, FG-011, FG-017) */
 #define NNP_PPU_VALID_59BIT_MASK	PPU_VALID_WORD_MASK
@@ -51,6 +52,7 @@
 #define NNP_TAIL80_SLOTS		NNP_LEG_TAIL80_SLOTS
 #define NNP_SILICON_ADAPTER_SLOTS	NNP_LEG_ADAPTER_SLOTS
 #define NNP_DEFAULT_PRIMARY_HW_PORT	5U
+#define NNP_LAN_CONDUIT_HW_PORT		5U
 #define NNP_ZX279133_MAX_PC		NNP_LEG_ZX279133_MAX_PC
 #define NNP_ZX279132_MAX_PC		NNP_LEG_ZX279132_MAX_PC
 
@@ -565,9 +567,17 @@ struct nnp_priv {
 	bool is_zx279132;
 	bool multi_port_mode;
 	bool has_pon_port;
+	bool has_lan_conduit;
+	bool lan_datapath_ready;
+	bool lan_dsa_active;
 	bool hw_ready;
 	u8 primary_hw_port;
 	u8 pon_hw_port;
+	u8 lan_child_count;
+	atomic_t lan_datapath_refs;
+	struct zx279133_lan_service lan_service;
+	struct net_device *lan_ndev;
+	struct platform_device *lan_child_pdevs[2];
 	bool pon_is_epon;
 	bool pon_has_vlan_rewrite;
 	bool pon_child_populated;
@@ -809,6 +819,7 @@ int nnp_flow_offload_roam_redirect(struct nnp_priv *priv,
 				    const u8 sta_dmac[ETH_ALEN],
 				    u8 new_dst_hw_port, u16 opt_vlan_vid,
 				    u32 *out_updated_nhs);
+int nnp_flow_offload_setup_ft(struct nnp_priv *priv, void *type_data);
 int nnp_ndo_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		      void *type_data);
 
