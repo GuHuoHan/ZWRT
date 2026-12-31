@@ -116,6 +116,39 @@ function getMsdToken() {
 	}
 }
 
+// A separate multicast VLAN does not tell us where the ISP expects IGMP.
+// Offer a test only for a stalled live stream on the managed IPoE pair.
+function showMsdIgmpHint(st, channels) {
+	if (!st || !st.enabled || !st.active || (st.mode !== 'ipoe_wan_only' && st.mode !== 'ipoe_route') ||
+	    !st.wan_dev || !st.vlan_id || !st.mcast_vlan || st.vlan_id === st.mcast_vlan)
+		return false;
+
+	var ipoe = st.ipoe || {}, msd = st.msd || {}, d = msd.daemon || {};
+	if (!ipoe.up || ipoe.pending || ipoe.proto !== 'dhcp' || !ipoe.ipaddr || ipoe.ipaddr === '0.0.0.0' ||
+	    !msd.enabled || !msd.running || d.total_kbps !== 0 ||
+	    ipoe.device !== st.wan_dev + '.' + st.vlan_id || d.ucast_iface !== ipoe.device ||
+	    d.mcast_iface !== st.wan_dev + '.' + st.mcast_vlan || d.igmp_iface !== d.mcast_iface)
+		return false;
+
+	// MSD refuses an independent IGMP join on the public WAN.
+	if ([ 'wan', 'wan6' ].some(function(net) {
+		var ports = uci.get('network', net, 'device') || uci.get('network', net, 'ifname') || '';
+		var devices = (Array.isArray(ports) ? ports.join(' ') : String(ports)).split(/\s+/);
+		return devices.indexOf(ipoe.device) >= 0 || devices.indexOf('@zte_iptv_wan') >= 0;
+	}))
+		return false;
+
+	var waiting = channels.some(function(ch) {
+		return ch.mode === 'multicast' && ch.clients > 0 && ch.kbps === 0;
+	});
+	if (!waiting || uci.get('zte_msd', 'main', 'enabled') !== '1')
+		return false;
+
+	return [ 'igmp_iface', 'mcast_iface', 'ucast_iface' ].every(function(key) {
+		return (uci.get('zte_msd', 'main', key) || 'auto') === 'auto';
+	});
+}
+
 function appendMsdToken(url, token) {
 	var u = String(url || '').trim();
 	var tok = token == null ? '' : String(token);
@@ -1442,6 +1475,8 @@ return view.extend({
 						_('同频道多终端共享单个环形缓冲区，自动剥离 12B RTP 头输出纯净 MPEG-TS'))
 				])
 			]),
+			showMsdIgmpHint(st, channels) ? E('div', { 'class': 'ziptv-tile-sub' },
+				_('当前 IGMP 跟随组播接收口。部分双 VLAN 线路要求从 IPTV 单播口加组。若直播码率持续为 0，可将「独立 IGMP 上行接口」改为 zte_iptv_wan，组播接收口保持不变。应用后重试同一频道，无效时改回自动。')) : '',
 			chTable,
 			extraRows.length ? E('table', { 'class': 'ziptv-mini-table' }, [
 				E('thead', {}, E('tr', {}, [
@@ -2278,7 +2313,7 @@ return view.extend({
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function() { self.applyMsdLivePreset(); }
 					}, _('一键填入仅直播预设')),
-					E('small', { 'style': 'opacity:0.8;' }, _('mcast/igmp=auto · IGMPv2 · FCC/RTSP 关闭 · 端口 4022 · 4K 稳定预置'))
+					E('small', { 'style': 'opacity:0.8;' }, _('组播、IGMP 和单播接口将重置为自动。如需指定 IGMP 上行口，请填入预设后重新选择。IGMPv2 · FCC/RTSP 关闭 · 端口 4022 · 4K 稳定预置'))
 				])
 			]);
 		};
@@ -2360,12 +2395,15 @@ return view.extend({
 		o.datatype = 'range(0,3600)';
 		o.default = '0';
 
-		o = s.taboption('hub', form.ListValue, 'bind_cpu', _('CPU 核心亲和性绑定'));
-		o.value('0', _('自动均衡调度（默认）'));
+		o = s.taboption('hub', form.ListValue, 'bind_cpu', _('CPU 核心亲和性绑定'),
+			_('推荐“自动避开网卡 RX 中断核”，启动时自动读取网卡 RX IRQ 所在核并将转发进程绑定至空闲核，避免高码率 4K 组播下与网卡软中断同核争抢导致丢包。'));
+		o.value('auto', _('自动避开网卡 RX 中断核（推荐）'));
+		o.value('0', _('不绑定（系统自动调度）'));
+		o.value('cpu0', _('绑定至 CPU0'));
 		o.value('1', _('绑定至 CPU1'));
 		o.value('2', _('绑定至 CPU2'));
 		o.value('3', _('绑定至 CPU3'));
-		o.default = '0';
+		o.default = 'auto';
 
 		o = s.taboption('fcc_rtsp', form.Flag, 'enable_fcc', _('启用运营商 FCC 快速切台引擎'),
 			_('兼容电信/联通中兴与华为局端 FCC 协议 (RTCP PT=205 FMT=2/3/4/5)：换台瞬间先向局端拉取 I 帧单播流秒出画面，收到同步通知后无缝平滑切回组播流并去重。'));
