@@ -453,29 +453,61 @@ for (let vk in sort(keys(vap_vid_info), (a, b) => int(a) - int(b))) {
 	}
 }
 
-/* Discover wifi-device sections & assign band bits (1=2G, 2=5G, 4=5GH, 8=6G) */
+/* Discover wifi-device sections & assign band bits (1=2G, 2=5G, 4=5GH, 8=6G).
+ * Keep the same band rule as sync-local-wifi.uc and luci.zmesh: explicit band
+ * uses order; inferred 5G stays 5g when unique, else uses channel (>=100 = 5gh). */
 let radios = [];
-let seen_5g = 0;
 ctx.foreach('wireless', 'wifi-device', function(s) {
 	let band_str = lc(s.band || '');
 	let ch = int(s.channel || 0);
-	let bbit = 1;
-	let is_6g = false;
-	if (band_str === '6g') {
-		bbit = 8;
-		is_6g = true;
-	} else if (band_str === '5g' || ch >= 36) {
-		bbit = (seen_5g === 0) ? 2 : 4;
-		seen_5g++;
-	} else {
-		bbit = 1;
+	const explicit = (band_str in [ '2g', '5g', '5gh', '6g' ]);
+	let band = band_str;
+	if (!explicit) {
+		const hw = lc('' + (s.hwmode || ''));
+		band = ((index(hw, 'a') >= 0 && index(hw, 'g') < 0) || ch >= 36) ? '5g' : '2g';
 	}
 	push(radios, {
 		name: s['.name'],
-		bbit: bbit,
-		is_6g: is_6g
+		band: band,
+		oband: band,
+		explicit: explicit,
+		ch: ch
 	});
 });
+const count_5g = length(filter(radios, (r) => r.oband == '5g' || r.oband == '5gh'));
+let seen_5g = false;
+for (let r in radios) {
+	let sb = r.oband;
+	if (sb == '5g' || sb == '5gh') {
+		if (r.explicit) {
+			if (sb == '5gh')
+				seen_5g = true;
+			else if (seen_5g)
+				sb = '5gh';
+			else
+				seen_5g = true;
+		} else if (count_5g <= 1) {
+			sb = '5g';
+			seen_5g = true;
+		} else if (sb == '5gh') {
+			seen_5g = true;
+		} else if (r.ch >= 100) {
+			sb = '5gh';
+			seen_5g = true;
+		} else if (r.ch > 0 && r.ch < 100) {
+			sb = '5g';
+			seen_5g = true;
+		} else if (seen_5g) {
+			sb = '5gh';
+		} else {
+			sb = '5g';
+			seen_5g = true;
+		}
+	}
+	r.band = sb;
+	r.bbit = (sb == '6g') ? 8 : ((sb == '5gh') ? 4 : ((sb == '5g') ? 2 : 1));
+	r.is_6g = (sb == '6g');
+}
 
 let bands_off = int(plan.global_bands_off || 0);
 let beacon_int = int(plan.beacon_int_ms || 100);
@@ -533,7 +565,7 @@ function same_ap_value(a, b) {
 
 /* On a borrowed LAN AP share the original values with sync-local-wifi.
  * Keep later edits, and release a primary even when the AC plan is empty. */
-const AP_OPTS = [ 'ssid', 'key', 'encryption', 'hidden', 'wds', 'disabled', 'isolate',
+const AP_OPTS = [ 'ssid', 'key', 'encryption', 'sae', 'sae_password', 'hidden', 'wds', 'disabled', 'isolate',
 	'ieee80211w', 'ieee80211k', 'bss_transition', 'ieee80211r', 'mobility_domain',
 	'ft_over_ds', 'ft_psk_generate_local', 'r0kh', 'r1kh', 'macfilter', 'maclist' ];
 function remember_primary(sec) {
@@ -555,18 +587,46 @@ function write_vap_section(sec, dev_name, is_6g, vap) {
 	let net_name = (vid >= 2) ? `zmesh_vlan_${vid}` : (guest ? 'zmesh_guest' : 'lan');
 	let sec_info = akm_to_uci(vap.akm_mask, is_6g);
 	let pass = vap.passphrase || '';
+	/* QWRT/QSDK qcawificfg80211 wants the vendor dialect: sae-mixed is written
+	 * as psk2+ccmp plus sae=1, and r0kh/r1kh entries are space separated. */
+	const dev_type = '' + (ctx.get('wireless', dev_name, 'type') || '');
+	const is_qca = (dev_type === 'qcawificfg80211' || dev_type === 'qcawifi');
+	let sec_enc = sec_info.enc, sec_sae = null, sec_pmf = sec_info.ieee80211w;
+	if (is_qca) {
+		if (sec_info.enc === 'sae-mixed') {
+			sec_enc = 'psk2+ccmp';
+			sec_sae = '1';
+			sec_pmf = '1';
+		} else if (sec_info.enc === 'sae') {
+			/* QCA qcawificfg80211.sh handles pure SAE under ccmp*|gcmp*
+			 * with sae=1 + ieee80211w=2 (same as zmesh-agent). */
+			sec_enc = 'ccmp';
+			sec_sae = '1';
+			sec_pmf = '2';
+		}
+	}
 
 	ctx.set('wireless', sec, 'wifi-iface');
 	ctx.set('wireless', sec, 'device', dev_name);
 	ctx.set('wireless', sec, 'mode', 'ap');
 	ctx.set('wireless', sec, 'network', net_name);
 	ctx.set('wireless', sec, 'ssid', vap.ssid || 'ZMesh');
-	ctx.set('wireless', sec, 'encryption', sec_info.enc);
-	ctx.set('wireless', sec, 'ieee80211w', sec_info.ieee80211w);
+	ctx.set('wireless', sec, 'encryption', sec_enc);
+	if (sec_sae != null)
+		ctx.set('wireless', sec, 'sae', sec_sae);
+	else
+		ctx.delete('wireless', sec, 'sae');
+	ctx.set('wireless', sec, 'ieee80211w', sec_pmf);
 	if (sec_info.need_key && length(pass) >= 8)
 		ctx.set('wireless', sec, 'key', pass);
 	else
 		ctx.delete('wireless', sec, 'key');
+	/* QWRT native LuCI keeps WPA3 passphrases in list sae_password; keep it
+	 * in lockstep with option key or hostapd.sh may read a stale key. */
+	if (sec_sae != null && sec_info.need_key && length(pass) >= 8)
+		ctx.set('wireless', sec, 'sae_password', [ pass ]);
+	else
+		ctx.delete('wireless', sec, 'sae_password');
 
 	ctx.set('wireless', sec, 'hidden', vap.hidden ? '1' : '0');
 	if (guest)
@@ -596,9 +656,10 @@ function write_vap_section(sec, dev_name, is_6g, vap) {
 		ctx.set('wireless', sec, 'mobility_domain', mdid);
 		ctx.set('wireless', sec, 'ft_over_ds', '0');
 		if (sec_info.is_sae && vap.kh_key && length(vap.kh_key) === 32) {
+			const kh_sep = is_qca ? ' ' : ',';
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '0');
-			ctx.set('wireless', sec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${vap.kh_key}` ]);
-			ctx.set('wireless', sec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${vap.kh_key}` ]);
+			ctx.set('wireless', sec, 'r0kh', [ `ff:ff:ff:ff:ff:ff${kh_sep}*${kh_sep}${vap.kh_key}` ]);
+			ctx.set('wireless', sec, 'r1kh', [ `00:00:00:00:00:00${kh_sep}00:00:00:00:00:00${kh_sep}${vap.kh_key}` ]);
 		} else {
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '1');
 			ctx.delete('wireless', sec, 'r0kh');
