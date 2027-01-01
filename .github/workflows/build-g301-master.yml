@@ -1,0 +1,250 @@
+name: Build G301 firmware (master)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "Batch suffix (e.g. 112 = Jan 1, 2nd build); empty = auto"
+        required: false
+        default: ""
+  schedule:
+    # Every 3 hours (UTC); Beijing time 02:00 / 05:00 / 08:00 / 11:00 / 14:00 / 17:00 / 20:00 / 23:00
+    - cron: '0 */3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: g301-master-build
+  cancel-in-progress: false
+
+env:
+  DEVICE: zte_g301
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check and sync upstream master
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          UP_SHA="$(gh api repos/fxfall/ZWRT/commits/master --jq .sha)"
+          CUR_SHA="$(gh api repos/GuHuoHan/ZWRT/commits/master --jq .sha)"
+          BEHIND="$(gh api "repos/GuHuoHan/ZWRT/compare/${UP_SHA}...${CUR_SHA}" --jq .behind_by)"
+          echo "upstream=$UP_SHA fork=$CUR_SHA behind=$BEHIND"
+          if [ "$BEHIND" = "0" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            BUILT_TAG="$(gh api "repos/GuHuoHan/ZWRT/releases?per_page=100" --paginate \
+              --jq '.[] | select(.draft == false) | select(.tag_name | startswith("ZWRT-G301-")) | select((.body // "") | contains("BASE_SHA: '"${UP_SHA}"'")) | .tag_name' | head -n 1 || true)"
+            if [ -n "$BUILT_TAG" ]; then
+              echo "Upstream ${UP_SHA} already released as ${BUILT_TAG}; skipping build."
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Upstream ${UP_SHA} has no successful G301 release; rebuilding."
+          fi
+          if [ "$BEHIND" != "0" ]; then
+            gh api -X POST repos/GuHuoHan/ZWRT/merges \
+              -f base=master -f head="$UP_SHA" \
+              -f commit_message="Merge branch 'fxfall:master' into master (auto sync ${UP_SHA:0:12})"
+            CUR_SHA="$(gh api repos/GuHuoHan/ZWRT/commits/master --jq .sha)"
+            echo "Synced fork master to $CUR_SHA"
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$CUR_SHA" >> "$GITHUB_OUTPUT"
+          UP_BASE="$UP_SHA"
+          echo "up_sha=${UP_BASE}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        if: steps.sync.outputs.build == 'true'
+        with:
+          ref: ${{ steps.sync.outputs.sha || github.sha }}
+
+      - name: Install build dependencies
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo update-alternatives --set awk /usr/bin/gawk || true
+
+      - name: Update & install feeds
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Fix upstream mosquitto PKG_HASH mismatch
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          sed -i 's/47d66fc98d9f8714bdc700dfe690dbe80c9fbe93c00a21b04dc61d00e1667b34/dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660/' feeds/packages/net/mosquitto/Makefile
+
+      - name: Fix upstream rust CI-LLVM download 404
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          sed -i 's/--set=llvm.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
+
+      - name: Restore prebuilt LLVM BPF toolchain
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          if [ -f llvm-bpf/.llvm-version ]; then
+            echo "llvm-bpf already present: $(cat llvm-bpf/.llvm-version)"
+            exit 0
+          fi
+          URL="https://github.com/GuHuoHan/ZWRT/releases/download/llvm-bpf-21.1.6/llvm-bpf-21.1.6-linux-x86_64.tar.zst"
+          if curl -fsSL --retry 3 --retry-delay 5 -o /tmp/llvm-bpf.tar.zst "$URL"; then
+            mkdir -p llvm-bpf
+            tar --zstd -xf /tmp/llvm-bpf.tar.zst -C llvm-bpf --strip-components=1
+            echo "restored prebuilt llvm-bpf: $(cat llvm-bpf/.llvm-version)"
+          else
+            echo "prebuilt cache unavailable; llvm-bpf will be built from source"
+          fi
+
+      - name: Configure target and packages
+        if: steps.sync.outputs.build == 'true'
+        run: |
+          cat > .config <<'CFG'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279132=y
+          CONFIG_TARGET_zte_zx279132_DEVICE_zte_g301=y
+          CONFIG_PACKAGE_luci-app-zte-pon=y
+          CONFIG_PACKAGE_luci-app-zte-sqm=y
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_zte-iptv-epg-shanghai=y
+          CONFIG_PACKAGE_luci-app-zte-fttr=y
+          CONFIG_PACKAGE_zte-fttrd=y
+          CONFIG_PACKAGE_luci-app-zte-ops=y
+          CONFIG_PACKAGE_luci-app-zte-audit=y
+          CONFIG_PACKAGE_luci-app-zte-ip6-mtu=y
+          CONFIG_PACKAGE_luci-app-zte-oc=y
+          CONFIG_PACKAGE_zte-pon-tools=y
+          CONFIG_PACKAGE_npu-qos=y
+          CONFIG_PACKAGE_sqm-npu-policy=y
+          CONFIG_PACKAGE_luci-app-tailscale-community=y
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_zmeshd=y
+          CONFIG_PACKAGE_zmesh-ctl=y
+          CONFIG_PACKAGE_luci-app-zmesh=y
+          CONFIG_PACKAGE_zmesh-agent=y
+          CONFIG_PACKAGE_zmesh-backhaul=y
+          CONFIG_PACKAGE_prplmesh=y
+          CONFIG_PACKAGE_prplmesh-helper=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_vlmcsd=y
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-app-watchcat=y
+          CONFIG_PACKAGE_luci-app-autoreboot=y
+          CONFIG_PACKAGE_luci-app-usteer=y
+          CONFIG_PACKAGE_luci-app-mosquitto=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_mcfast=y
+          CFG
+          sed -i 's/^          //' .config
+          cp .config .config.requested
+          make defconfig
+          echo '--- target check ---'
+          grep '^CONFIG_TARGET_zte' .config || true
+          echo '--- LLVM config check ---'
+          grep -E '^CONFIG_(USE_LLVM|BPF_TOOLCHAIN)' .config || true
+
+      - name: Download sources
+        if: steps.sync.outputs.build == 'true'
+        run: make download -j$(nproc)
+
+      - name: Build firmware
+        if: steps.sync.outputs.build == 'true'
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: List outputs
+        if: steps.sync.outputs.build == 'true' && always()
+        run: ls -la bin/targets/zte/zx279132/ || true
+
+      - name: Upload firmware artifacts
+        if: steps.sync.outputs.build == 'true' && success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: g301-master-firmware-${{ github.run_id }}
+          path: |
+            bin/targets/zte/zx279132/*sysupgrade*
+            bin/targets/zte/zx279132/*initramfs*
+            bin/targets/zte/zx279132/*.manifest
+          if-no-files-found: error
+
+      - name: Publish firmware Release
+        if: steps.sync.outputs.build == 'true' && success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          HEAD_SHA: ${{ github.sha }}
+          UP_SHA: ${{ steps.sync.outputs.up_sha }}
+          BATCH_INPUT: ${{ github.event.inputs.batch }}
+        run: |
+          set -e
+          MD="$(TZ=Asia/Shanghai date +%-m%-d)"
+          if [ -n "$BATCH_INPUT" ]; then
+            SUFFIX="$BATCH_INPUT"
+          else
+            BATCH="$(gh release list --repo GuHuoHan/ZWRT --limit 100 --json tagName | grep -oE "ZWRT-G301-${MD}[0-9]+" | sed "s/ZWRT-G301-${MD}//" | sort -n | tail -1 || true)"
+            SUFFIX="${MD}$(( ${BATCH:-0} + 1 ))"
+          fi
+          echo "BUILD_SUFFIX=$SUFFIX" >> "$GITHUB_ENV"
+          OUT="bin/targets/zte/zx279132"
+          IMAGE_BASE="zwrt-zte-zx279132-g301-${SUFFIX}"
+          cp "$OUT"/*sysupgrade*.bin "${IMAGE_BASE}-squashfs-sysupgrade.bin"
+          cp "$OUT"/*initramfs.itb "${IMAGE_BASE}-initramfs.itb"
+          cp "$OUT"/*.manifest "${IMAGE_BASE}.manifest"
+          sha256sum "${IMAGE_BASE}-squashfs-sysupgrade.bin" "${IMAGE_BASE}-initramfs.itb" "${IMAGE_BASE}.manifest" > "${IMAGE_BASE}.sha256"
+          LATEST_TAG="$(gh api "repos/GuHuoHan/ZWRT/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft == false) | select(.tag_name | startswith("ZWRT-G301-")) | [.created_at, .tag_name] | @tsv' \
+            | sort -r | head -n 1 | cut -f2 || true)"
+          PREV_BASE=""
+          if [ -n "$LATEST_TAG" ]; then
+            PREV_BASE="$(gh release view "$LATEST_TAG" --repo GuHuoHan/ZWRT --json body --jq '.body' | grep -oE 'BASE_SHA: [0-9a-f]{40}' | head -1 | awk '{print $2}' || true)"
+          fi
+          PLUGIN_COUNT="$(grep -c '^CONFIG_PACKAGE_.*=y$' .config.requested 2>/dev/null || true)"
+          PLUGIN_COUNT="${PLUGIN_COUNT:-0}"
+          {
+            printf '# ZWRT G301 编译更新日志（%s）\n\n' "$SUFFIX"
+            printf -- '- 构建时间：%s\n' "$(TZ=Asia/Shanghai date '+%F %T %z')"
+            printf -- '- 源码基线：`fxfall/ZWRT` master `%s`\n' "${UP_SHA:-$HEAD_SHA}"
+            printf 'BASE_SHA: %s\n' "${UP_SHA:-$HEAD_SHA}"
+            printf -- '- 上次基线：%s\n' "${PREV_BASE:-无}"
+            printf -- '- CI 运行：[#%s](https://github.com/GuHuoHan/ZWRT/actions/runs/%s)\n' "$RUN_ID" "$RUN_ID"
+            printf -- '- 配置：%s 个选定软件包（含上海电信 EPG 扩展 `zte-iptv-epg-shanghai`），LLVM 21.1.6 预编译缓存\n\n' "$PLUGIN_COUNT"
+            printf '## 本版上游增量更新\n\n'
+            if [ -n "$PREV_BASE" ] && [ "$PREV_BASE" != "${UP_SHA:-$HEAD_SHA}" ]; then
+              gh api "repos/fxfall/ZWRT/compare/${PREV_BASE}...${UP_SHA}" \
+                --jq '.commits[] | "- \(.sha[0:12]) \(.commit.message | split("\n")[0])"'
+            else
+              gh api "repos/fxfall/ZWRT/commits/${UP_SHA:-$HEAD_SHA}" \
+                --jq '"- \(.sha[0:12]) \(.commit.message | split("\n")[0])"'
+            fi
+            printf '\n## 文件校验（SHA256）\n\n```text\n'
+            cat "${IMAGE_BASE}.sha256"
+            printf '```\n'
+          } > "${IMAGE_BASE}-更新日志.md"
+          TAG="ZWRT-G301-${SUFFIX}"
+          gh release create "$TAG" --title "ZWRT G301 固件（${SUFFIX}）" --notes-file "${IMAGE_BASE}-更新日志.md" \
+            "${IMAGE_BASE}-squashfs-sysupgrade.bin" \
+            "${IMAGE_BASE}-initramfs.itb" \
+            "${IMAGE_BASE}.manifest" \
+            "${IMAGE_BASE}.sha256" \
+            "${IMAGE_BASE}-更新日志.md"
