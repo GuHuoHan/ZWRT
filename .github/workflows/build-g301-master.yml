@@ -46,7 +46,7 @@ jobs:
           fi
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "sha=$CUR_SHA" >> "$GITHUB_OUTPUT"
-          UP_BASE="$(gh api "repos/GuHuoHan/ZWRT/commits/${CUR_SHA}" --jq '.parents[-1].sha')"
+          UP_BASE="$UP_SHA"
           echo "up_sha=${UP_BASE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
@@ -165,13 +165,11 @@ jobs:
         run: make -j$(nproc) || make -j1 V=s
 
       - name: List outputs
-        if: steps.sync.outputs.build == 'true'
-        if: always()
+        if: steps.sync.outputs.build == 'true' && always()
         run: ls -la bin/targets/zte/zx279132/ || true
 
       - name: Upload firmware artifacts
-        if: steps.sync.outputs.build == 'true'
-        if: success()
+        if: steps.sync.outputs.build == 'true' && success()
         uses: actions/upload-artifact@v6
         with:
           name: g301-master-firmware-${{ github.run_id }}
@@ -182,8 +180,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish firmware Release
-        if: steps.sync.outputs.build == 'true'
-        if: success()
+        if: steps.sync.outputs.build == 'true' && success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.run_id }}
