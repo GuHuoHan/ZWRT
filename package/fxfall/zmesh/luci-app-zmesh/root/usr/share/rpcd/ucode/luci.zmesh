@@ -2617,17 +2617,40 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					const onu_cands = {};
 					const node_cands = {};
 					for (let line in split(fdb_raw, '\n')) {
-						const fm = match(line, /mac=([0-9a-fA-F:]{17})\b.*\bgem=0x([0-9a-fA-F]+)\b.*\bonu=([0-9]+)\b.*\bage_ms=([0-9]+)\b/);
-						if (!fm)
+						let fmac = '', fgem = -1, foid = '', fage = -1;
+						for (let tok in split(trim(line), /[ \t]+/)) {
+							if (substr(tok, 0, 4) == 'mac=') {
+								const mv = match(substr(tok, 4), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})$/);
+								if (mv)
+									fmac = lc(mv[1]);
+							} else if (substr(tok, 0, 6) == 'gem=0x') {
+								const gv = match(substr(tok, 6), /^([0-9a-fA-F]+)$/);
+								if (gv)
+									fgem = int(gv[1], 16);
+							} else if (substr(tok, 0, 4) == 'onu=') {
+								const ov = match(substr(tok, 4), /^([0-9]+)$/);
+								if (ov)
+									foid = '' + (+ov[1]);
+							} else if (substr(tok, 0, 7) == 'age_ms=') {
+								const av = match(substr(tok, 7), /^([0-9]+)$/);
+								if (av)
+									fage = +av[1];
+							}
+						}
+						if (!length(fmac) || fgem < 0 || !length(foid) || fage < 0)
 							continue;
-						const fmac = lc(fm[1]);
-						const fgem = int(fm[2], 16);
-						const foid = '' + (+fm[3]);
-						const fage = +fm[4];
 						if (fage > FTTR_FDB_MAX_AGE_MS)
 							continue;
 						const mn = mesh_by_mac[fmac];
 						if (!mn || !mn.online || merged_ids[mn.node_id])
+							continue;
+						/* Only direct hop-1 non-wireless candidates on fttr0 (or unresolved port) */
+						if (+(mn.hops || 1) > 1)
+							continue;
+						if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
+							continue;
+						const mn_if = lc(trim('' + (mn.rx_ifname || mn.backhaul_port || '')));
+						if (length(mn_if) > 0 && mn_if != 'fttr0')
 							continue;
 						const po = pending_by_oid[foid];
 						if (!po)
@@ -2665,6 +2688,10 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			for (let mn in nodes) {
 				if (mn.node_id == ctrl_mac || merged_ids[mn.node_id] || !mn.online)
 					continue;
+				if (+(mn.hops || 1) > 1)
+					continue;
+				if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
+					continue;
 				if (lc(mn.rx_ifname || '') == 'fttr0' || uc(mn.backhaul_port || '') == 'FTTR0')
 					push(unmatched_fttr_nodes, mn);
 			}
@@ -2685,7 +2712,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				const sn_lc = po.sn_lc;
 				const is_on = po.is_on;
 				const onu_ov = lookup_override(overrides, `fttr-${sn_lc}`);
-				const onu_name = o.alias || `FTTR-ONU-${o.onu_id || 1}`;
+				const onu_name = o.alias || `FTTR-ONU-${o.onu_id != null ? o.onu_id : 1}`;
 				push(nodes, {
 					node_id: `fttr-${sn_lc}`,
 					al_mac: o.mac || sn_clean,
