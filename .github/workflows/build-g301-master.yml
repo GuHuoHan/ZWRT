@@ -46,6 +46,8 @@ jobs:
           fi
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "sha=$CUR_SHA" >> "$GITHUB_OUTPUT"
+          UP_BASE="$(gh api "repos/GuHuoHan/ZWRT/commits/${CUR_SHA}" --jq '.parents[-1].sha')"
+          echo "up_sha=${UP_BASE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
         if: steps.sync.outputs.build == 'true'
@@ -186,6 +188,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.run_id }}
           HEAD_SHA: ${{ github.sha }}
+          UP_SHA: ${{ steps.sync.outputs.up_sha }}
           BATCH_INPUT: ${{ github.event.inputs.batch }}
         run: |
           set -e
@@ -202,15 +205,28 @@ jobs:
           cp "$OUT"/*initramfs.itb "G301-${SUFFIX}-initramfs.itb"
           cp "$OUT"/*.manifest "G301-${SUFFIX}.manifest"
           sha256sum "G301-${SUFFIX}-sysupgrade.bin" "G301-${SUFFIX}-initramfs.itb" "G301-${SUFFIX}.manifest" > "G301-${SUFFIX}.sha256"
+          LATEST_TAG="$(gh release list --repo GuHuoHan/ZWRT --limit 1 --json tagName --jq '.[0].tagName' || true)"
+          PREV_BASE=""
+          if [ -n "$LATEST_TAG" ]; then
+            PREV_BASE="$(gh release view "$LATEST_TAG" --repo GuHuoHan/ZWRT --json body --jq '.body' | grep -oE 'BASE_SHA: [0-9a-f]{40}' | head -1 | awk '{print $2}' || true)"
+          fi
           {
             printf '# ZWRT G301 编译更新日志（%s）\n\n' "$SUFFIX"
             printf -- '- 构建时间：%s\n' "$(TZ=Asia/Shanghai date '+%F %T %z')"
-            printf -- '- 源码基线：`fxfall/ZWRT` master `%s`\n' "$HEAD_SHA"
+            printf -- '- 源码基线：`fxfall/ZWRT` master `%s`\n' "${UP_SHA:-$HEAD_SHA}"
+            printf 'BASE_SHA: %s\n' "${UP_SHA:-$HEAD_SHA}"
+            printf -- '- 上次基线：%s\n' "${PREV_BASE:-无}"
             printf -- '- CI 运行：[#%s](https://github.com/GuHuoHan/ZWRT/actions/runs/%s)\n' "$RUN_ID" "$RUN_ID"
             printf -- '- 配置：38 个选定插件 + 上海电信 EPG 扩展（`zte-iptv-epg-shanghai`），LLVM 21.1.6 预编译缓存\n\n'
-            printf '## 本版上游更新\n\n'
-            git log --oneline -15
-            printf '## 文件校验（SHA256）\n\n```text\n'
+            printf '## 本版上游增量更新\n\n'
+            if [ -n "$PREV_BASE" ] && [ "$PREV_BASE" != "${UP_SHA:-$HEAD_SHA}" ]; then
+              gh api "repos/fxfall/ZWRT/compare/${PREV_BASE}...${UP_SHA}" \
+                --jq '.commits[] | "- \(.sha[0:12]) \(.commit.message | split("\n")[0])"'
+            else
+              gh api "repos/fxfall/ZWRT/commits/${UP_SHA:-$HEAD_SHA}" \
+                --jq '"- \(.sha[0:12]) \(.commit.message | split("\n")[0])"'
+            fi
+            printf '\n## 文件校验（SHA256）\n\n```text\n'
             cat "G301-${SUFFIX}.sha256"
             printf '```\n'
           } > "G301-${SUFFIX}-更新日志.md"
