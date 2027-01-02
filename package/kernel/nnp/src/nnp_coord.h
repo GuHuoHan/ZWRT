@@ -114,4 +114,37 @@ long nnp_coord_pipeline_query_ioctl(struct nnp_kmod_priv *vpriv,
 /* Global singleton helper for external modules calling `nnp_ext_api.h` */
 struct nnp_kmod_priv *nnp_coord_get_primary_vpriv(void);
 
+/* Coordinator-owned NNP-TUN subsystem (`nnp_coord_tun.c`, HAL + Coord SSOT) */
+struct nnp_coord_tun_state;
+struct in6_addr;
+
+int nnp_coord_tun_init(struct nnp_kmod_priv *vpriv,
+		       struct nnp_coord_tun_state **out_tun);
+void nnp_coord_tun_quiesce(struct nnp_coord_tun_state *tun);
+void nnp_coord_tun_free(struct nnp_coord_tun_state *tun);
+struct nnp_coord_tun_state *
+nnp_coord_get_tun(const struct nnp_kmod_priv *vpriv);
+
+/* Lockless SDT 16 dport shadow lookup from coord projection */
+bool nnp_coord_tun_dport_is_bypassed(const struct nnp_kmod_priv *vpriv,
+				     bool is_udp, u16 dport);
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+void nnp_coord_tun_replay_hw_locked(struct nnp_kmod_priv *vpriv);
+
+long nnp_coord_tun_op_ioctl(struct nnp_kmod_priv *vpriv, void __user *argp);
+long nnp_coord_tun_cfg_v2_ioctl(struct nnp_kmod_priv *vpriv, void __user *argp);
+bool nnp_coord_tun_is_fakeip_v4(const struct nnp_kmod_priv *vpriv, __be32 ip);
+bool nnp_coord_tun_is_fakeip_v6(const struct nnp_kmod_priv *vpriv,
+				const struct in6_addr *ip);
+bool nnp_coord_tun_xdp_active(const struct nnp_kmod_priv *vpriv);
+u16 nnp_coord_tun_rx_xdp_batch(struct nnp_kmod_priv *vpriv,
+			       struct page_frag_cache *nc,
+			       const struct nnp_tun_rx_batch_item *items,
+			       u16 count, u8 *consumed_mask);
+bool nnp_coord_tun_rx_hook(struct nnp_kmod_priv *vpriv, struct sk_buff *skb,
+			   bool hw_fakeip_hit, u32 m3);
+void nnp_coord_tun_debugfs_show(struct seq_file *m,
+				const struct nnp_kmod_priv *vpriv);
+
 #endif /* __NNP_COORD_H__ */

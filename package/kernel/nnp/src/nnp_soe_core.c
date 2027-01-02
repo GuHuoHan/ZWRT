@@ -188,7 +188,7 @@ static bool nnp_soe_rx_hook(void *soe_ctx, u8 idm_q, u16 rx_buf_idx,
 
 	qslot = nnp_soe_q_to_slot(idm_q);
 	if (unlikely(qslot < 0))
-		qslot = 0;
+		return false;
 	qs = &core->q_stage[qslot];
 
 	if (unlikely(atomic_read(&qs->inflight) + (int)qs->count >=

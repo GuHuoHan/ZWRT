@@ -3211,21 +3211,9 @@ static int nnp_parse_cls_rule_ctx(struct nnp_kmod_priv *vpriv,
 
 	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
 	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
-		struct flow_match_ipv4_addrs mv4_chk;
-
-		flow_rule_match_ipv4_addrs(rule, &mv4_chk);
-		if (nnp_ctl_tun_v2_is_fakeip_v4(vpriv, mv4_chk.key->dst) ||
-		    nnp_ctl_tun_v2_is_fakeip_v4(vpriv, mv4_chk.key->src))
-			return -EOPNOTSUPP;
 		*out_is_ipv6 = false;
 	} else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS &&
 		   flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
-		struct flow_match_ipv6_addrs mv6_chk;
-
-		flow_rule_match_ipv6_addrs(rule, &mv6_chk);
-		if (nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &mv6_chk.key->dst) ||
-		    nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &mv6_chk.key->src))
-			return -EOPNOTSUPP;
 		*out_is_ipv6 = true;
 	} else {
 		return -EOPNOTSUPP;
@@ -5234,8 +5222,8 @@ static bool nnp_ft_is_tun_conflict_v4(const struct nnp_kmod_priv *vpriv,
 	if (drv->fakeip_rss_configured > 0U &&
 	    nnp_fakeip_match_and_bucket6(sip, dip, sport, dport, &bucket6))
 		return true;
-	return nnp_ctl_tun_v2_is_fakeip_v4(vpriv, htonl(sip)) ||
-	       nnp_ctl_tun_v2_is_fakeip_v4(vpriv, htonl(dip));
+	return nnp_coord_tun_is_fakeip_v4(vpriv, htonl(sip)) ||
+	       nnp_coord_tun_is_fakeip_v4(vpriv, htonl(dip));
 }
 
 static bool nnp_ft_is_tun_conflict_v6(const struct nnp_kmod_priv *vpriv,
@@ -5248,8 +5236,8 @@ static bool nnp_ft_is_tun_conflict_v6(const struct nnp_kmod_priv *vpriv,
 		s6.s6_addr32[k] = htonl(sip6[k]);
 		d6.s6_addr32[k] = htonl(dip6[k]);
 	}
-	return nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &s6) ||
-	       nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &d6);
+	return nnp_coord_tun_is_fakeip_v6(vpriv, &s6) ||
+	       nnp_coord_tun_is_fakeip_v6(vpriv, &d6);
 }
 
 /* Caller holds `vpriv->base.datapath_lock`. */

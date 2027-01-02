@@ -269,7 +269,8 @@ start_service() {
 	if [ "$sqm_tunnel_qos" -eq 0 ]; then
 		procd_append_param env PRISM_SQM_TUNNEL_QOS=0
 	fi
-	procd_append_param env QUIC_GO_DISABLE_GSO=1
+	# Linux 7.3 software UDP_SEGMENT fallback works cleanly with FG-139 (eth0 TX CSUM off),
+	# cutting QUIC softirq overhead; leave UDP GSO enabled by default.
 	[ -n "$GO_MEMLIMIT" ] && procd_append_param env "GOMEMLIMIT=$GO_MEMLIMIT"
 	[ -n "$GO_GOGC" ] && procd_append_param env "GOGC=$GO_GOGC"
 	procd_set_param limits nofile="65535 65535"

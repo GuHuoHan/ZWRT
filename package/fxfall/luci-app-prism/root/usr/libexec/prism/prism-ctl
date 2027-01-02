@@ -293,30 +293,24 @@ EOF
 }
 
 find_npu_tun_sysfs() {
-	local p
-	for p in /sys/bus/platform/devices/*.ethernet/npu_tun; do
-		if [ -f "$p" ]; then
-			printf '%s\n' "$p"
-			return 0
-		fi
-	done
 	return 1
 }
 
 npu_tun_write() {
-	local cmd="${1:-}" npu_sysfs=""
+	local cmd="${1:-}"
 	[ -n "$cmd" ] || return 1
-	if npu_sysfs="$(find_npu_tun_sysfs)"; then
-		printf '%s\n' "$cmd" > "$npu_sysfs" 2>/dev/null && return 0
-	fi
 	if [ -x "$MEM_TOOL" ]; then
 		"$MEM_TOOL" tun-set "$cmd" >/dev/null 2>&1 && return 0
+	fi
+	if command -v nnp-ctl >/dev/null 2>&1; then
+		# shellcheck disable=SC2086
+		nnp-ctl tun dport $cmd >/dev/null 2>&1 && return 0
 	fi
 	return 1
 }
 
 npu_tun_read() {
-	local npu_sysfs="" raw=""
+	local raw=""
 	if [ -x "$MEM_TOOL" ]; then
 		raw="$("$MEM_TOOL" tun-stat 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
 		if [ -n "$raw" ]; then
@@ -329,15 +323,15 @@ npu_tun_read() {
 			return 0
 		fi
 	fi
-	if [ -r /sys/kernel/debug/nnp/status ]; then
-		raw="$(grep '^tun_v2:' /sys/kernel/debug/nnp/status 2>/dev/null || true)"
+	if command -v nnp-ctl >/dev/null 2>&1; then
+		raw="$(nnp-ctl tun status 2>/dev/null || true)"
 		if [ -n "$raw" ]; then
 			printf '%s\n' "$raw"
 			return 0
 		fi
 	fi
-	if npu_sysfs="$(find_npu_tun_sysfs)"; then
-		raw="$(tr '\n' ' ' < "$npu_sysfs" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
+	if [ -r /sys/kernel/debug/nnp/status ]; then
+		raw="$(grep '^tun_v2:' /sys/kernel/debug/nnp/status 2>/dev/null || true)"
 		if [ -n "$raw" ]; then
 			printf '%s\n' "$raw"
 			return 0
@@ -1122,9 +1116,7 @@ sync_sec_tunables() {
 	fi
 	[ -d "$dir" ] || return 0
 	set_tunable "$dir/cached_arena" 1
-	set_tunable "$dir/spin_us" 150
-	set_tunable "$dir/coal_pkts" 1
-	set_tunable "$dir/coal_ticks" 1
+	set_tunable "$dir/spin_us" 400
 }
 
 ensure_xfrmi_dev_up() {
@@ -3663,11 +3655,13 @@ build_and_apply_firewall() {
 		fi
 	fi
 
-	local cur_flags cur_mtu
+	local cur_flags cur_mtu cur_txq
 	cur_flags="$(cat "/sys/class/net/$CFG_TUN_DEV/flags" 2>/dev/null || echo 0x0)"
 	cur_mtu="$(cat "/sys/class/net/$CFG_TUN_DEV/mtu" 2>/dev/null || echo 0)"
-	if [ $((cur_flags & 1)) -eq 0 ] || [ "$cur_mtu" != "$CFG_TUN_MTU" ]; then
-		ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	cur_txq="$(cat "/sys/class/net/$CFG_TUN_DEV/tx_queue_len" 2>/dev/null || echo 0)"
+	if [ $((cur_flags & 1)) -eq 0 ] || [ "$cur_mtu" != "$CFG_TUN_MTU" ] || [ "${cur_txq:-0}" -lt 2048 ]; then
+		ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" txqueuelen 2048 2>/dev/null || \
+			ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
 	fi
 	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
 	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
@@ -3675,6 +3669,7 @@ build_and_apply_firewall() {
 	fi
 	set_tunable /proc/sys/net/core/rmem_max 2097152
 	set_tunable /proc/sys/net/core/wmem_max 2097152
+	set_tunable /proc/sys/net/core/netdev_max_backlog 4096
 	sync_sec_tunables /sys/module/zx279133_ipsec/parameters
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	del_ip_rules_by_pref "" "$RT_PREF"

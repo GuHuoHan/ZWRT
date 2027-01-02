@@ -459,6 +459,7 @@ struct nnp_rx_buf {
 #define NNP_TX_SLOT_SKB		0U
 #define NNP_TX_SLOT_SOE_SLAB	1U
 #define NNP_TX_SLOT_SOE_RX_POOL	2U
+#define NNP_TX_SLOT_SKB_DIRECT	3U
 
 struct nnp_tx_slot {
 	struct sk_buff *skb;

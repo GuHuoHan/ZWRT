@@ -947,6 +947,16 @@ NNP_STATIC_ASSERT(offsetof(struct nnp_sdt18_woe_rx_ba_map_val, tid6_tid7_ba_map3
 #define NNP_SDT23_SOE_TNL_BASE_BLK         31936U
 #define NNP_SDT23_SOE_TNL_DEPTH            512U       /* 512 protocol-agnostic SOE tunnel rows (16B each) */
 #define NNP_SDT23_SOE_TNL_ABI_HASH64       0x50e20a7b3c4d91f0ULL
+#define NNP_SDT24_TUN_PREFIX_CFG_LOGICAL_ID 24U
+#define NNP_SDT24_TUN_PREFIX_CFG_SDT_NO     24U
+#define NNP_SDT24_TUN_PREFIX_CFG_BASE_BLK   32448U
+#define NNP_SDT24_TUN_PREFIX_CFG_DEPTH      4U        /* 4 x 16B TUN FakeIP prefix/control rows */
+#define NNP_SDT24_TUN_PREFIX_CFG_ABI_HASH64 0x7a1c9e24f408b5d3ULL
+#define NNP_TUN_CFG_F_V4_PREFIX             (1U << 0) /* Row 0 w1/w2 custom IPv4 FakeIP [lo, lo+size_m1] */
+#define NNP_TUN_CFG_F_V6_PREFIX             (1U << 1) /* Row 1 (+Row 2 if bit4) IPv6 FakeIP range */
+#define NNP_TUN_CFG_F_V4_REALIP_DPORT       (1U << 2) /* Optional IPv4 Real-IP SDT 16 dport steer */
+#define NNP_TUN_CFG_F_V6_REALIP_DPORT       (1U << 3) /* Optional IPv6 Real-IP SDT 16 dport steer */
+#define NNP_TUN_CFG_F_V6_CHECK_LO64         (1U << 4) /* Row 2 check IPv6 low 64 bits (prefix > /64) */
 #define NNP_FLOW_W0_CLEAR_DF               (1U << 11) /* SDT 9 6->4 RFC 7915 s5.1 <=1280B clear-DF mode (D2) */
 #define NNP_SDT10_W0_P96_MODE_SHIFT        11U        /* bits[12:11] inline Prefix96 mode (D3) */
 #define NNP_SDT10_W0_P96_MODE_MASK         (0x3U << 11)
@@ -1047,7 +1057,7 @@ struct nnp_abi_table_spec {
 	uint64_t c11_abi_hash64;
 };
 
-#define NNP_CANONICAL_TABLE_COUNT 22U
+#define NNP_CANONICAL_TABLE_COUNT 23U
 static const struct nnp_abi_table_spec NNP_CANONICAL_TABLES[NNP_CANONICAL_TABLE_COUNT] = {
 	{ 0U, 0U, 1U, 4U, 16U, 0xffU, 0x00U, 0x00U, 20480U, 20480U, 64U, 0x5b3ff7494418a5dcULL },
 	{ 1U, 1U, 3U, 8U, 16U, 0x01U, 0x1fU, 0x0fU, 1024U, 1024U, 256U, 0xe6f606d887b2133eULL },
@@ -1070,15 +1080,16 @@ static const struct nnp_abi_table_spec NNP_CANONICAL_TABLES[NNP_CANONICAL_TABLE_
 	{ 18U, 18U, 1U, 4U, 16U, 0xffU, 0x00U, 0x00U, 27712U, 27712U, 4096U, 0x20e9a53b7cecb872ULL },
 	{ 19U, 19U, 1U, 4U, 16U, 0xffU, 0x00U, 0x00U, 31808U, 31808U, 128U, 0x6e1fe677c4d40c32ULL },
 	{ 23U, 23U, 1U, 4U, 16U, 0xffU, 0x00U, 0x00U, 31936U, 31936U, 512U, 0x50e20a7b3c4d91f0ULL },
+	{ 24U, 24U, 1U, 4U, 16U, 0xffU, 0x00U, 0x00U, 32448U, 32448U, 4U, 0x7a1c9e24f408b5d3ULL },
 	{ 26U, 26U, 4U, 4U, 16U, 0xffU, 0x00U, 0x00U, 40960U, 45056U, 4096U, 0xe225c3e21249c2faULL },
 };
 
 
 static const uint8_t NNP_C11_ABI_HEADER_SHA256[32] = {
-	0x33U, 0xfbU, 0x4cU, 0x67U, 0x79U, 0xa0U, 0x8bU, 0xfcU,
-	0x68U, 0x1fU, 0xddU, 0x9bU, 0xd3U, 0xcbU, 0xe1U, 0xcfU,
-	0x63U, 0x53U, 0x29U, 0xa3U, 0xb3U, 0x18U, 0xb9U, 0xebU,
-	0x19U, 0x01U, 0xf0U, 0x8bU, 0x3cU, 0x09U, 0xa7U, 0x99U
+	0xaeU, 0x5fU, 0xa1U, 0xdfU, 0xceU, 0xd1U, 0x63U, 0xc5U,
+	0xb3U, 0x03U, 0x2dU, 0x2fU, 0xadU, 0x44U, 0x74U, 0xfaU,
+	0x40U, 0x57U, 0x32U, 0xd7U, 0x25U, 0x4dU, 0x1bU, 0xd2U,
+	0x2cU, 0x88U, 0x4fU, 0x57U, 0x4eU, 0xe8U, 0x10U, 0xfcU
 };
 
 #endif /* NNP_GENERATED_HW_ABI_H */

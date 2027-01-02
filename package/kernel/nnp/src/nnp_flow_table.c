@@ -280,9 +280,11 @@ int nnp_idm_classify_rx_desc(uint32_t w1, uint32_t m3,
 		out->is_bridge_hairpin = 1U;
 		out->skb_mark = m3;
 		m3_carries_low_port = false;
-	} else if (m3 == NNP_IDM_FAKEIP_TAG32) {
+	} else if (m3 == NNP_IDM_FAKEIP_TAG32 ||
+		   (m3 & 0xffffffc0U) == 0x46414b00U ||
+		   (m3 & 0xffffffc0U) == 0x464b4900U) {
 		out->is_fakeip_tun = 1U;
-		out->skb_mark = NNP_IDM_FAKEIP_TAG32;
+		out->skb_mark = m3;
 		m3_carries_low_port = false;
 	} else if (m3_hi == NNP_IDM_ACL_TAG_HI16) {
 		out->is_acl_audit = 1U;

@@ -4691,8 +4691,10 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	ndev->ethtool_ops = &nnp_ethtool_ops;
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = 2000;
-	ndev->hw_features = NETIF_F_RXCSUM | NETIF_F_HW_TC;
-	ndev->features |= NETIF_F_RXCSUM | NETIF_F_HIGHDMA | NETIF_F_HW_TC;
+	ndev->hw_features = NETIF_F_RXCSUM | NETIF_F_SG | NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_RXCSUM | NETIF_F_SG | NETIF_F_HIGHDMA |
+			  NETIF_F_HW_TC;
+	ndev->vlan_features |= NETIF_F_RXCSUM | NETIF_F_SG;
 
 	np = netdev_priv(ndev);
 	np->core = priv;

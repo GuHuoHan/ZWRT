@@ -569,6 +569,8 @@ struct nnp_ext_hook_req {
 #define ZTE_NPU_TUN_V2_F_ROUTE_FIB	(1U << 1)
 #define ZTE_NPU_TUN_V2_F_PPU_DPORT	(1U << 2)
 #define ZTE_NPU_TUN_V2_F_DL_DIRECT	(1U << 3)
+#define ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST	(1U << 4)
+#define ZTE_NPU_TUN_V2_F_LAN_MAC_ACL	(1U << 5)
 
 #define ZTE_NPU_TUN_V2_S_ACTIVE		(1U << 0)
 #define ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED	(1U << 1)
@@ -576,6 +578,21 @@ struct nnp_ext_hook_req {
 #define ZTE_NPU_TUN_V2_S_DL_DIRECT_READY (1U << 3)
 #define ZTE_NPU_TUN_V2_S_IS_ZX279132	(1U << 4)
 #define ZTE_NPU_TUN_V2_PORT_BYTES	(4096U * 4U)
+#define ZTE_NPU_TUN_V2_MAX_V4_RANGES	16384U
+#define ZTE_NPU_TUN_V2_MAX_V6_RANGES	16384U
+#define ZTE_NPU_TUN_V2_MAX_MACS		256U
+
+struct zte_npu_ip4_range {
+	__u32 start_host;
+	__u32 end_host;
+};
+
+struct zte_npu_ip6_range {
+	__be64 start_hi;
+	__be64 start_lo;
+	__be64 end_hi;
+	__be64 end_lo;
+};
 
 struct zte_npu_direct_ip_item {
 	__u8  family;

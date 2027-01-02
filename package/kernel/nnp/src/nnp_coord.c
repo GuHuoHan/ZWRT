@@ -98,6 +98,7 @@ struct nnp_coord_state {
 	struct nnp_admit_table __rcu *ext_admit_tbl;
 
 	/* Zero-torn proxy TUN admission projection (heap bitmaps, 0B stack) */
+	struct nnp_coord_tun_state *tun;
 	u8   tun_guard_mode;
 	bool tun_guard_active;
 	u64  port_fakeip_mask64;
@@ -127,6 +128,43 @@ static struct nnp_kmod_priv *g_coord_primary_vpriv;
 struct nnp_kmod_priv *nnp_coord_get_primary_vpriv(void)
 {
 	return READ_ONCE(g_coord_primary_vpriv);
+}
+
+struct nnp_coord_tun_state *
+nnp_coord_get_tun(const struct nnp_kmod_priv *vpriv)
+{
+	struct nnp_coord_state *coord;
+
+	if (!vpriv)
+		return NULL;
+	coord = READ_ONCE(vpriv->coord);
+	return coord ? READ_ONCE(coord->tun) : NULL;
+}
+
+bool nnp_coord_tun_dport_is_bypassed(const struct nnp_kmod_priv *vpriv,
+				     bool is_udp, u16 dport)
+{
+	struct nnp_coord_state *coord;
+	u16 slice11;
+	u64 vword, m64;
+
+	if (!vpriv)
+		return false;
+	coord = READ_ONCE(vpriv->coord);
+	if (!coord || !READ_ONCE(coord->tun_guard_active) ||
+	    !coord->tcp_dport_bits || !coord->udp_dport_bits ||
+	    !coord->slice_valid_bits)
+		return false;
+
+	slice11 = nnp_tun_dport_slice_index(is_udp, dport);
+	vword = READ_ONCE(coord->slice_valid_bits[slice11 >> 6]);
+	if (((vword >> (slice11 & 63U)) & 1ULL) == 0ULL)
+		return false;
+
+	m64 = (slice11 < NNP_COORD_DPORT_WORDS) ?
+		READ_ONCE(coord->tcp_dport_bits[slice11]) :
+		READ_ONCE(coord->udp_dport_bits[slice11 - NNP_COORD_DPORT_WORDS]);
+	return ((m64 >> (dport & 63U)) & 1ULL) == 0ULL;
 }
 
 static u8 nnp_coord_sdt_kind(u8 sdt_no)
@@ -583,8 +621,8 @@ static u8 nnp_coord_check_tun_shadow_ro(const struct nnp_kmod_priv *vpriv,
 			s6.s6_addr32[k] = htonl(ctx->sip6_h[k]);
 			d6.s6_addr32[k] = htonl(ctx->dip6_h[k]);
 		}
-		if (nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &d6) ||
-		    nnp_ctl_tun_v2_is_fakeip_v6(vpriv, &s6))
+		if (nnp_coord_tun_is_fakeip_v6(vpriv, &d6) ||
+		    nnp_coord_tun_is_fakeip_v6(vpriv, &s6))
 			return NNP_ADMIT_REASON_TUN_FAKEIP;
 		return NNP_ADMIT_REASON_NONE;
 	}
@@ -636,8 +674,8 @@ static u8 nnp_coord_check_tun_shadow_ro(const struct nnp_kmod_priv *vpriv,
 		}
 	}
 
-	if (nnp_ctl_tun_v2_is_fakeip_v4(vpriv, htonl(ctx->dip_h)) ||
-	    nnp_ctl_tun_v2_is_fakeip_v4(vpriv, htonl(ctx->sip_h)))
+	if (nnp_coord_tun_is_fakeip_v4(vpriv, htonl(ctx->dip_h)) ||
+	    nnp_coord_tun_is_fakeip_v4(vpriv, htonl(ctx->sip_h)))
 		return NNP_ADMIT_REASON_TUN_FAKEIP;
 
 	return NNP_ADMIT_REASON_NONE;
@@ -1409,6 +1447,15 @@ int nnp_coord_init(struct nnp_kmod_priv *vpriv)
 		return -ENOMEM;
 	}
 
+	if (nnp_coord_tun_init(vpriv, &coord->tun)) {
+		destroy_workqueue(coord->inval_wq);
+		kfree(coord->slice_valid_bits);
+		kfree(coord->udp_dport_bits);
+		kfree(coord->tcp_dport_bits);
+		kfree(coord);
+		return -ENOMEM;
+	}
+
 	WRITE_ONCE(vpriv->coord, coord);
 	WRITE_ONCE(g_coord_primary_vpriv, vpriv);
 
@@ -1451,6 +1498,7 @@ void nnp_coord_quiesce(struct nnp_kmod_priv *vpriv)
 		flush_workqueue(wq);
 		destroy_workqueue(wq);
 	}
+	nnp_coord_tun_quiesce(coord->tun);
 
 	mutex_lock(&coord->ext_admit_lock);
 	tbl = rcu_dereference_protected(
@@ -1486,6 +1534,8 @@ void nnp_coord_free(struct nnp_kmod_priv *vpriv)
 	WRITE_ONCE(vpriv->coord, NULL);
 	synchronize_rcu();
 
+	nnp_coord_tun_free(coord->tun);
+	coord->tun = NULL;
 	kfree(coord->slice_valid_bits);
 	kfree(coord->udp_dport_bits);
 	kfree(coord->tcp_dport_bits);

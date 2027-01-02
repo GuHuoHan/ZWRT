@@ -52,13 +52,13 @@
 #define NNP_FW_MANIFEST_HDR_BYTES         128U
 #define NNP_FW_TLV_ABI_SPEC_HASH64        0x0307U
 #define NNP_FW_TLV_ABI_SPEC_HASH64_LEN    8U
-#define NNP_FW_ABI_SPEC_HASH64            0x583cb2342545e586ULL
+#define NNP_FW_ABI_SPEC_HASH64            0xe80989569dcc9777ULL
 #define NNP_FW_MF_FLAGS_KNOWN_MASK        0x001fU
 #define NNP_FW_DROP_REASON_BRIDGE_ISO     9U
 #define NNP_FW_DROP_REASON_UDP6_ZERO_CSUM 11U
 
 /* === Full-Chip Resource Map & Frozen WED Reservations === */
-#define NNP_FW_SDT_COUNT                  22U
+#define NNP_FW_SDT_COUNT                  23U
 #define NNP_FW_SE_MAX_SDTS                128U
 #define NNP_FW_MAX_VPORTS                 64U
 #define NNP_FW_ZCAM_BUDGET_133            5120U
@@ -95,6 +95,8 @@
 #define NNP_FW_SOE_TX_VPORT               62U
 #define NNP_FW_SDT23_SOE_TNL_BASE_BLK     31936U
 #define NNP_FW_SDT23_SOE_TNL_DEPTH        512U
+#define NNP_FW_SDT24_TUN_PREFIX_BASE_BLK  32448U
+#define NNP_FW_SDT24_TUN_PREFIX_DEPTH     4U
 #define NNP_FW_SOE_RX_Q0                  14U
 #define NNP_FW_SOE_RX_Q1                  8U
 #define NNP_FW_SOE_RX_Q2                  9U
@@ -157,6 +159,11 @@ NNP_HAL_INLINE uint32_t nnp_fw_unpack_sdt0_w1_default_vid12(uint32_t raw) { retu
 #define NNP_FW_BF_SDT0_W1_NAT66_MODE_MASK  0x00010000U
 NNP_HAL_INLINE uint32_t nnp_fw_pack_sdt0_w1_nat66_mode(uint32_t v) { return nnp_fw_bf_pack32(v, 16U, 1U); }
 NNP_HAL_INLINE uint32_t nnp_fw_unpack_sdt0_w1_nat66_mode(uint32_t raw) { return nnp_fw_bf_unpack32(raw, 16U, 1U); }
+#define NNP_FW_BF_SDT0_W1_TUN_PREFIX_CFG_EN_LSB   17U
+#define NNP_FW_BF_SDT0_W1_TUN_PREFIX_CFG_EN_WIDTH 1U
+#define NNP_FW_BF_SDT0_W1_TUN_PREFIX_CFG_EN_MASK  0x00020000U
+NNP_HAL_INLINE uint32_t nnp_fw_pack_sdt0_w1_tun_prefix_cfg_en(uint32_t v) { return nnp_fw_bf_pack32(v, 17U, 1U); }
+NNP_HAL_INLINE uint32_t nnp_fw_unpack_sdt0_w1_tun_prefix_cfg_en(uint32_t raw) { return nnp_fw_bf_unpack32(raw, 17U, 1U); }
 #define NNP_FW_BF_SDT0_W1_SQM_DSCP_EN_LSB   18U
 #define NNP_FW_BF_SDT0_W1_SQM_DSCP_EN_WIDTH 1U
 #define NNP_FW_BF_SDT0_W1_SQM_DSCP_EN_MASK  0x00040000U
@@ -955,10 +962,10 @@ NNP_HAL_STATIC_ASSERT((0x400f3fffU & 0x80000000U) == 0U, "SDT14_ACL_W0 ZCAM BIT(
 
 /* Joint 32-byte SHA-256 over canonical(nnp_abi.h) || canonical(nnp_fw_hal.h) (TLV 0x0304) */
 static const uint8_t NNP_FW_HAL_JOINT_ABI_SHA256[32] NNP_HAL_MAYBE_UNUSED = {
-	0x33U, 0xfbU, 0x4cU, 0x67U, 0x79U, 0xa0U, 0x8bU, 0xfcU,
-	0x68U, 0x1fU, 0xddU, 0x9bU, 0xd3U, 0xcbU, 0xe1U, 0xcfU,
-	0x63U, 0x53U, 0x29U, 0xa3U, 0xb3U, 0x18U, 0xb9U, 0xebU,
-	0x19U, 0x01U, 0xf0U, 0x8bU, 0x3cU, 0x09U, 0xa7U, 0x99U
+	0xaeU, 0x5fU, 0xa1U, 0xdfU, 0xceU, 0xd1U, 0x63U, 0xc5U,
+	0xb3U, 0x03U, 0x2dU, 0x2fU, 0xadU, 0x44U, 0x74U, 0xfaU,
+	0x40U, 0x57U, 0x32U, 0xd7U, 0x25U, 0x4dU, 0x1bU, 0xd2U,
+	0x2cU, 0x88U, 0x4fU, 0x57U, 0x4eU, 0xe8U, 0x10U, 0xfcU
 };
 
 #endif /* NNP_FW_HAL_H */

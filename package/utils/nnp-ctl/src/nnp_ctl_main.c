@@ -1888,6 +1888,580 @@ static __attribute__((__noinline__)) int cmd_xlate_stats(int argc, char **argv)
 	return cat_debugfs_leaf(dbg_p, "--file", 0, NULL);
 }
 
+/* =========================================================================
+ * NNP-TUN v2 Binary UAPI (`0x0e` 216B & `0x0a` 608B on `/dev/nnp`)
+ * ========================================================================= */
+#define NNP_CTL_TUN_OP_GET		0U
+#define NNP_CTL_TUN_OP_SET_CMD		1U
+#define NNP_CTL_TUN_CMD_MAX		512U
+
+#define NNP_CTL_TUN_V2_OP_APPLY_FULL	1U
+#define NNP_CTL_TUN_V2_OP_UPDATE_PORTS	2U
+#define NNP_CTL_TUN_V2_OP_DIRECT_BATCH	3U
+#define NNP_CTL_TUN_V2_OP_DIRECT_FLUSH	4U
+#define NNP_CTL_TUN_V2_OP_GET_STATS	5U
+#define NNP_CTL_TUN_V2_OP_DISABLE	6U
+
+#define NNP_CTL_TUN_V2_F_ENABLED	(1U << 0)
+#define NNP_CTL_TUN_V2_F_ROUTE_FIB	(1U << 1)
+#define NNP_CTL_TUN_V2_F_PPU_DPORT	(1U << 2)
+#define NNP_CTL_TUN_V2_F_DL_DIRECT	(1U << 3)
+#define NNP_CTL_TUN_V2_F_ACL_ALLOWLIST	(1U << 4)
+#define NNP_CTL_TUN_V2_F_LAN_MAC_ACL	(1U << 5)
+
+#define NNP_CTL_TUN_V2_S_ACTIVE		(1U << 0)
+#define NNP_CTL_TUN_V2_S_PPU_TUN_ARMED	(1U << 1)
+#define NNP_CTL_TUN_V2_S_PPU_DPORT_ARMED (1U << 2)
+#define NNP_CTL_TUN_V2_S_DL_DIRECT_READY (1U << 3)
+#define NNP_CTL_TUN_V2_S_IS_ZX279132	(1U << 4)
+
+struct nnp_ctl_tun_op_uapi {
+	uint32_t version;
+	uint32_t op;
+	uint32_t flags;
+	uint32_t reserved0;
+	uint8_t  enabled;
+	uint8_t  active;
+	uint8_t  auto_discover;
+	uint8_t  route_fib;
+	uint8_t  ppu_armed;
+	uint8_t  rss_isolated;
+	uint8_t  esp_rss_active;
+	uint8_t  dev_count;
+	uint64_t rx_xmit_packets;
+	uint64_t rx_xmit_bytes;
+	uint64_t rx_csum_valid;
+	uint64_t rx_route_hits;
+	uint64_t rx_bypass_hits;
+	uint64_t rx_ring_drops;
+	uint64_t rx_fallbacks;
+	uint64_t rx_esp_hash_packets;
+	uint32_t cmd_len;
+	uint32_t reserved;
+	char     cmd[NNP_CTL_TUN_CMD_MAX];
+};
+
+struct nnp_ctl_tun_direct_uapi {
+	uint8_t  family;
+	uint8_t  is_del;
+	uint16_t ttl_sec;
+	uint8_t  addr[16];
+};
+
+struct nnp_ctl_tun_v2_uapi {
+	uint32_t version;
+	uint32_t op;
+	uint32_t flags;
+	uint32_t route_fwmark;
+	char     tun_name[16];
+	char     lan_name[16];
+	uint32_t fakeip4_net;
+	uint8_t  fakeip4_plen;
+	uint8_t  fakeip6_plen;
+	uint16_t lan_mac_count;
+	uint64_t fakeip6_hi;
+	uint64_t fakeip6_lo;
+	uint32_t bypass_v4_count;
+	uint32_t bypass_v6_count;
+	uint32_t lan_acl_v4_count;
+	uint32_t lan_acl_v6_count;
+	uint32_t direct_batch_count;
+	uint32_t port_bitmap_bytes;
+	uint64_t bypass_v4_ptr;
+	uint64_t bypass_v6_ptr;
+	uint64_t lan_acl_v4_ptr;
+	uint64_t lan_acl_v6_ptr;
+	uint64_t lan_macs_ptr;
+	uint64_t port_bitmap_ptr;
+	uint64_t direct_batch_ptr;
+	uint32_t status_flags;
+	uint32_t direct_ht_entries;
+	uint64_t rx_fakeip_hits;
+	uint64_t rx_route_hits;
+	uint64_t rx_dport_bypasses;
+	uint64_t rx_cn_acl_bypasses;
+	uint64_t rx_direct_ht_hits;
+	uint64_t tx_dl_direct_pkts;
+	uint64_t tx_dl_sqm_punts;
+};
+
+_Static_assert(sizeof(struct nnp_ctl_tun_op_uapi) == 608U,
+	       "nnp_ctl_tun_op_uapi ABI mismatch");
+_Static_assert(sizeof(struct nnp_ctl_tun_direct_uapi) == 20U,
+	       "nnp_ctl_tun_direct_uapi ABI mismatch");
+_Static_assert(sizeof(struct nnp_ctl_tun_v2_uapi) == 216U,
+	       "nnp_ctl_tun_v2_uapi ABI mismatch");
+
+#ifdef __linux__
+static bool parse_ipv4_octets(const char *s, uint8_t out[4])
+{
+	unsigned int v[4];
+	const char *p = s;
+	int i;
+
+	for (i = 0; i < 4; ++i) {
+		char *end = NULL;
+		unsigned long val;
+
+		if (*p < '0' || *p > '9')
+			return false;
+		val = strtoul(p, &end, 10);
+		if (end == p || val > 255UL)
+			return false;
+		v[i] = (unsigned int)val;
+		if (i < 3) {
+			if (*end != '.')
+				return false;
+			p = end + 1;
+		} else {
+			if (*end != '\0')
+				return false;
+		}
+	}
+	for (i = 0; i < 4; ++i)
+		out[i] = (uint8_t)v[i];
+	return true;
+}
+
+static bool parse_ipv6_bytes(const char *s, uint8_t out[16])
+{
+	uint16_t head[8], tail[8];
+	int hcnt = 0, tcnt = 0, i;
+	bool seen_dc = false;
+	const char *p = s;
+
+	if (!s || !*s)
+		return false;
+	if (p[0] == ':' && p[1] == ':') {
+		seen_dc = true;
+		p += 2;
+	}
+	while (*p != '\0') {
+		char *end = NULL;
+		unsigned long val;
+
+		val = strtoul(p, &end, 16);
+		if (end == p || val > 0xffffUL)
+			return false;
+		if (!seen_dc) {
+			if (hcnt >= 8)
+				return false;
+			head[hcnt++] = (uint16_t)val;
+		} else {
+			if (tcnt >= 8)
+				return false;
+			tail[tcnt++] = (uint16_t)val;
+		}
+		p = end;
+		if (*p == '\0')
+			break;
+		if (*p != ':')
+			return false;
+		p++;
+		if (*p == ':') {
+			if (seen_dc)
+				return false;
+			seen_dc = true;
+			p++;
+		} else if (*p == '\0') {
+			return false;
+		}
+	}
+	if (!seen_dc && hcnt != 8)
+		return false;
+	if (seen_dc && (hcnt + tcnt) > 7)
+		return false;
+
+	memset(out, 0, 16U);
+	for (i = 0; i < hcnt; ++i) {
+		out[i * 2] = (uint8_t)(head[i] >> 8);
+		out[i * 2 + 1] = (uint8_t)(head[i] & 0xffU);
+	}
+	for (i = 0; i < tcnt; ++i) {
+		int dst = 8 - tcnt + i;
+
+		out[dst * 2] = (uint8_t)(tail[i] >> 8);
+		out[dst * 2 + 1] = (uint8_t)(tail[i] & 0xffU);
+	}
+	return true;
+}
+
+static bool parse_cidr4(const char *s, uint32_t *out_net_be, uint8_t *out_plen)
+{
+	char buf[32];
+	char *slash, *end = NULL;
+	uint8_t oct[4];
+	unsigned long plen;
+
+	if (!s || strlen(s) >= sizeof(buf))
+		return false;
+	memcpy(buf, s, strlen(s) + 1U);
+	slash = strchr(buf, '/');
+	if (!slash)
+		return false;
+	*slash++ = '\0';
+	if (!parse_ipv4_octets(buf, oct))
+		return false;
+	plen = strtoul(slash, &end, 10);
+	if (end == slash || *end != '\0' || plen < 8UL || plen > 32UL)
+		return false;
+	memcpy(out_net_be, oct, 4U);
+	*out_plen = (uint8_t)plen;
+	return true;
+}
+
+static bool parse_cidr6(const char *s, uint64_t *out_hi, uint64_t *out_lo,
+			uint8_t *out_plen)
+{
+	char buf[64];
+	char *slash, *end = NULL;
+	uint8_t raw[16];
+	unsigned long plen;
+	uint64_t hi = 0ULL, lo = 0ULL;
+	int i;
+
+	if (!s || strlen(s) >= sizeof(buf))
+		return false;
+	memcpy(buf, s, strlen(s) + 1U);
+	slash = strchr(buf, '/');
+	if (!slash)
+		return false;
+	*slash++ = '\0';
+	if (!parse_ipv6_bytes(buf, raw))
+		return false;
+	plen = strtoul(slash, &end, 10);
+	if (end == slash || *end != '\0' || plen < 8UL || plen > 128UL)
+		return false;
+	for (i = 0; i < 8; ++i) {
+		hi = (hi << 8) | raw[i];
+		lo = (lo << 8) | raw[i + 8];
+	}
+	*out_hi = hi;
+	*out_lo = lo;
+	*out_plen = (uint8_t)plen;
+	return true;
+}
+
+static int tun_open_dev(void)
+{
+	int fd = open("/dev/nnp", O_RDWR | O_CLOEXEC);
+
+	if (fd < 0)
+		fprintf(stderr, "error: open /dev/nnp failed: %s\n",
+			strerror(errno));
+	return fd;
+}
+
+static void tun_print_stats(const struct nnp_ctl_tun_v2_uapi *r, bool as_json)
+{
+	bool active = (r->status_flags & NNP_CTL_TUN_V2_S_ACTIVE) != 0U;
+	bool ppu_tun = (r->status_flags & NNP_CTL_TUN_V2_S_PPU_TUN_ARMED) != 0U;
+	bool ppu_dp = (r->status_flags & NNP_CTL_TUN_V2_S_PPU_DPORT_ARMED) != 0U;
+	bool dl_rdy = (r->status_flags & NNP_CTL_TUN_V2_S_DL_DIRECT_READY) != 0U;
+	const char *soc = (r->status_flags & NNP_CTL_TUN_V2_S_IS_ZX279132) ?
+			  "zx279132" : "zx279133";
+
+	if (as_json) {
+		printf("{\"active\":%s,\"ppu_tun_armed\":%s,\"ppu_dport_armed\":%s,"
+		       "\"dl_direct_ready\":%s,\"soc\":\"%s\",\"tun\":\"%s\","
+		       "\"lan\":\"%s\",\"flags\":%u,\"route_fwmark\":%u,"
+		       "\"direct_ht_entries\":%u,\"bypass_v4_count\":%u,"
+		       "\"bypass_v6_count\":%u,\"lan_acl_v4_count\":%u,"
+		       "\"lan_acl_v6_count\":%u,\"lan_mac_count\":%u,"
+		       "\"rx_fakeip_hits\":%llu,\"rx_route_hits\":%llu,"
+		       "\"rx_dport_bypasses\":%llu,\"rx_cn_acl_bypasses\":%llu,"
+		       "\"rx_direct_ht_hits\":%llu,\"tx_dl_direct_pkts\":%llu,"
+		       "\"tx_dl_sqm_punts\":%llu}\n",
+		       active ? "true" : "false",
+		       ppu_tun ? "true" : "false",
+		       ppu_dp ? "true" : "false",
+		       dl_rdy ? "true" : "false",
+		       soc, r->tun_name, r->lan_name,
+		       (unsigned int)r->flags, (unsigned int)r->route_fwmark,
+		       (unsigned int)r->direct_ht_entries,
+		       (unsigned int)r->bypass_v4_count,
+		       (unsigned int)r->bypass_v6_count,
+		       (unsigned int)r->lan_acl_v4_count,
+		       (unsigned int)r->lan_acl_v6_count,
+		       (unsigned int)r->lan_mac_count,
+		       (unsigned long long)r->rx_fakeip_hits,
+		       (unsigned long long)r->rx_route_hits,
+		       (unsigned long long)r->rx_dport_bypasses,
+		       (unsigned long long)r->rx_cn_acl_bypasses,
+		       (unsigned long long)r->rx_direct_ht_hits,
+		       (unsigned long long)r->tx_dl_direct_pkts,
+		       (unsigned long long)r->tx_dl_sqm_punts);
+		return;
+	}
+	printf("soc=%s active=%u ppu_tun=%u ppu_dport=%u dl_ready=%u tun=%s lan=%s "
+	       "flags=0x%x fwmark=0x%x direct_ht=%u bypass=%u/%u lan_acl=%u/%u/%u "
+	       "fakeip_hits=%llu route_hits=%llu dport_byp=%llu acl_byp=%llu "
+	       "direct_hits=%llu dl_direct=%llu dl_sqm=%llu\n",
+	       soc, active ? 1U : 0U, ppu_tun ? 1U : 0U, ppu_dp ? 1U : 0U,
+	       dl_rdy ? 1U : 0U,
+	       r->tun_name[0] ? r->tun_name : "-",
+	       r->lan_name[0] ? r->lan_name : "-",
+	       (unsigned int)r->flags, (unsigned int)r->route_fwmark,
+	       (unsigned int)r->direct_ht_entries,
+	       (unsigned int)r->bypass_v4_count,
+	       (unsigned int)r->bypass_v6_count,
+	       (unsigned int)r->lan_acl_v4_count,
+	       (unsigned int)r->lan_acl_v6_count,
+	       (unsigned int)r->lan_mac_count,
+	       (unsigned long long)r->rx_fakeip_hits,
+	       (unsigned long long)r->rx_route_hits,
+	       (unsigned long long)r->rx_dport_bypasses,
+	       (unsigned long long)r->rx_cn_acl_bypasses,
+	       (unsigned long long)r->rx_direct_ht_hits,
+	       (unsigned long long)r->tx_dl_direct_pkts,
+	       (unsigned long long)r->tx_dl_sqm_punts);
+}
+#endif
+
+static int cmd_tun(int argc, char **argv)
+{
+#ifndef __linux__
+	(void)argc;
+	(void)argv;
+	fprintf(stderr, "error: 'nnp-ctl tun' requires Linux /dev/nnp ioctl\n");
+	return 1;
+#else
+	const int ioc_v2 =
+		(int)(uint32_t)_IOWR('N', 0x0e, struct nnp_ctl_tun_v2_uapi);
+	const int ioc_op =
+		(int)(uint32_t)_IOWR('N', 0x0a, struct nnp_ctl_tun_op_uapi);
+	const char *action;
+	int fd, rc = 0;
+
+	if (argc < 1) {
+		fprintf(stderr,
+			"usage: nnp-ctl tun <status|stats|apply|disable|direct|dport> ...\n");
+		return 2;
+	}
+	action = argv[0];
+
+	if (strcmp(action, "status") == 0 || strcmp(action, "stats") == 0) {
+		bool as_json = (argc >= 2 && strcmp(argv[1], "--json") == 0);
+		struct nnp_ctl_tun_v2_uapi *req;
+
+		fd = tun_open_dev();
+		if (fd < 0)
+			return 1;
+		req = (struct nnp_ctl_tun_v2_uapi *)calloc(1U, sizeof(*req));
+		if (!req) {
+			close(fd);
+			return 1;
+		}
+		req->version = 2U;
+		req->op = NNP_CTL_TUN_V2_OP_GET_STATS;
+		if (ioctl(fd, ioc_v2, req) < 0) {
+			fprintf(stderr, "error: TUN_CFG_V2 GET_STATS failed: %s\n",
+				strerror(errno));
+			rc = 1;
+		} else {
+			tun_print_stats(req, as_json);
+		}
+		free(req);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(action, "disable") == 0) {
+		struct nnp_ctl_tun_v2_uapi *req;
+
+		fd = tun_open_dev();
+		if (fd < 0)
+			return 1;
+		req = (struct nnp_ctl_tun_v2_uapi *)calloc(1U, sizeof(*req));
+		if (!req) {
+			close(fd);
+			return 1;
+		}
+		req->version = 2U;
+		req->op = NNP_CTL_TUN_V2_OP_DISABLE;
+		if (ioctl(fd, ioc_v2, req) < 0) {
+			fprintf(stderr, "error: TUN_CFG_V2 DISABLE failed: %s\n",
+				strerror(errno));
+			rc = 1;
+		} else {
+			tun_print_stats(req, false);
+		}
+		free(req);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(action, "apply") == 0) {
+		struct nnp_ctl_tun_v2_uapi *req;
+		int i;
+
+		req = (struct nnp_ctl_tun_v2_uapi *)calloc(1U, sizeof(*req));
+		if (!req)
+			return 1;
+		req->version = 2U;
+		req->op = NNP_CTL_TUN_V2_OP_APPLY_FULL;
+		req->flags = NNP_CTL_TUN_V2_F_ENABLED;
+
+		for (i = 1; i < argc; ++i) {
+			if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
+				snprintf(req->tun_name, sizeof(req->tun_name),
+					 "%s", argv[++i]);
+			} else if (strcmp(argv[i], "--lan") == 0 && i + 1 < argc) {
+				snprintf(req->lan_name, sizeof(req->lan_name),
+					 "%s", argv[++i]);
+			} else if (strcmp(argv[i], "--fwmark") == 0 && i + 1 < argc) {
+				req->route_fwmark = (uint32_t)strtoul(argv[++i], NULL, 0);
+				if (req->route_fwmark != 0U)
+					req->flags |= NNP_CTL_TUN_V2_F_ROUTE_FIB;
+			} else if (strcmp(argv[i], "--fakeip4") == 0 && i + 1 < argc) {
+				if (!parse_cidr4(argv[++i], &req->fakeip4_net,
+						 &req->fakeip4_plen)) {
+					fprintf(stderr, "error: invalid --fakeip4 CIDR\n");
+					free(req);
+					return 2;
+				}
+			} else if (strcmp(argv[i], "--fakeip6") == 0 && i + 1 < argc) {
+				if (!parse_cidr6(argv[++i], &req->fakeip6_hi,
+						 &req->fakeip6_lo,
+						 &req->fakeip6_plen)) {
+					fprintf(stderr, "error: invalid --fakeip6 CIDR\n");
+					free(req);
+					return 2;
+				}
+			} else if (strcmp(argv[i], "--dport") == 0) {
+				req->flags |= NNP_CTL_TUN_V2_F_PPU_DPORT;
+			} else {
+				fprintf(stderr, "error: unknown apply arg '%s'\n", argv[i]);
+				free(req);
+				return 2;
+			}
+		}
+
+		fd = tun_open_dev();
+		if (fd < 0) {
+			free(req);
+			return 1;
+		}
+		if (ioctl(fd, ioc_v2, req) < 0) {
+			fprintf(stderr, "error: TUN_CFG_V2 APPLY_FULL failed: %s\n",
+				strerror(errno));
+			rc = 1;
+		} else {
+			tun_print_stats(req, false);
+		}
+		free(req);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(action, "direct") == 0 && argc >= 2) {
+		struct nnp_ctl_tun_v2_uapi *req;
+		struct nnp_ctl_tun_direct_uapi item;
+
+		req = (struct nnp_ctl_tun_v2_uapi *)calloc(1U, sizeof(*req));
+		if (!req)
+			return 1;
+		req->version = 2U;
+		if (strcmp(argv[1], "flush") == 0) {
+			req->op = NNP_CTL_TUN_V2_OP_DIRECT_FLUSH;
+		} else if ((strcmp(argv[1], "add") == 0 ||
+			    strcmp(argv[1], "del") == 0) && argc >= 3) {
+			memset(&item, 0, sizeof(item));
+			item.is_del = (strcmp(argv[1], "del") == 0) ? 1U : 0U;
+			item.ttl_sec = (argc >= 4) ?
+				       (uint16_t)strtoul(argv[3], NULL, 0) : 600U;
+			if (parse_ipv4_octets(argv[2], item.addr)) {
+				item.family = 2U; /* AF_INET */
+			} else if (parse_ipv6_bytes(argv[2], item.addr)) {
+				item.family = 10U; /* AF_INET6 */
+			} else {
+				fprintf(stderr, "error: invalid IP '%s'\n", argv[2]);
+				free(req);
+				return 2;
+			}
+			req->op = NNP_CTL_TUN_V2_OP_DIRECT_BATCH;
+			req->direct_batch_count = 1U;
+			req->direct_batch_ptr = (uint64_t)(uintptr_t)&item;
+		} else {
+			fprintf(stderr,
+				"usage: nnp-ctl tun direct <add|del <ip> [ttl] | flush>\n");
+			free(req);
+			return 2;
+		}
+
+		fd = tun_open_dev();
+		if (fd < 0) {
+			free(req);
+			return 1;
+		}
+		if (ioctl(fd, ioc_v2, req) < 0) {
+			fprintf(stderr, "error: TUN_CFG_V2 direct op failed: %s\n",
+				strerror(errno));
+			rc = 1;
+		} else {
+			tun_print_stats(req, false);
+		}
+		free(req);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(action, "dport") == 0 && argc >= 2) {
+		struct nnp_ctl_tun_op_uapi *op;
+		int i;
+		size_t pos = 0U;
+
+		op = (struct nnp_ctl_tun_op_uapi *)calloc(1U, sizeof(*op));
+		if (!op)
+			return 1;
+		op->version = 2U;
+		if (strcmp(argv[1], "show") == 0 || strcmp(argv[1], "get") == 0) {
+			op->op = NNP_CTL_TUN_OP_GET;
+		} else {
+			op->op = NNP_CTL_TUN_OP_SET_CMD;
+			for (i = 1; i < argc && pos + 2U < sizeof(op->cmd); ++i) {
+				int n = snprintf(op->cmd + pos,
+						 sizeof(op->cmd) - pos,
+						 "%s%s", (i > 1) ? " " : "",
+						 argv[i]);
+				if (n < 0 || (size_t)n >= sizeof(op->cmd) - pos)
+					break;
+				pos += (size_t)n;
+			}
+			op->cmd_len = (uint32_t)pos;
+		}
+
+		fd = tun_open_dev();
+		if (fd < 0) {
+			free(op);
+			return 1;
+		}
+		if (ioctl(fd, ioc_op, op) < 0) {
+			fprintf(stderr, "error: TUN_OP ioctl failed: %s\n",
+				strerror(errno));
+			rc = 1;
+		} else {
+			printf("enabled=%u active=%u ppu_armed=%u dport_count=%u "
+			       "rx_fakeip=%llu rx_route=%llu rx_bypass=%llu\n",
+			       (unsigned int)op->enabled,
+			       (unsigned int)op->active,
+			       (unsigned int)op->ppu_armed,
+			       (unsigned int)op->dev_count,
+			       (unsigned long long)op->rx_xmit_packets,
+			       (unsigned long long)op->rx_route_hits,
+			       (unsigned long long)op->rx_bypass_hits);
+		}
+		free(op);
+		close(fd);
+		return rc;
+	}
+
+	fprintf(stderr,
+		"usage: nnp-ctl tun <status|stats|apply|disable|direct|dport> ...\n");
+	return 2;
+#endif
+}
+
 static void print_usage(void)
 {
 	fprintf(stderr,
@@ -1901,6 +2475,7 @@ static void print_usage(void)
 		"  run-probes [--debugfs-ctl <path>]\n"
 		"  feature <list|enable|disable> [name] [--ports 0x7e] [--debugfs-ctl <path>]\n"
 		"  status [--status-file <path>]\n"
+		"  tun <status|stats [--json]|apply ...|disable|direct ...|dport ...>\n"
 		"  tables [--file <path>]\n"
 		"  pipeline [--json | --file <path>]\n"
 		"  trace [--ipv6] [--in-port N] [--proto tcp|udp|N] --sip IP --dip IP\n"
@@ -2034,6 +2609,8 @@ int main(int argc, char **argv)
 		return cmd_forward_ctl_args("tun_dport_set", 3, argc - 2, argv + 2);
 	if (strcmp(sub, "tun-dport-clear") == 0)
 		return cmd_forward_ctl_args("tun_dport_clear", 0, argc - 2, argv + 2);
+	if (strcmp(sub, "tun") == 0)
+		return cmd_tun(argc - 2, argv + 2);
 	if (strcmp(sub, "wan-pipe") == 0)
 		return cmd_forward_ctl_args("wan_pipe", 7, argc - 2, argv + 2);
 	if (strcmp(sub, "port-iso") == 0)

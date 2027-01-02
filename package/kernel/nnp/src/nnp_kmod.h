@@ -18,6 +18,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/page_frag_cache.h>
 #include <linux/rwsem.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -555,6 +556,27 @@ struct nnp_rx_group_stats {
 	u8 poll_cursor;
 } ____cacheline_aligned_in_smp;
 
+#define NNP_TUN_XDP_BATCH_MAX		16U
+
+struct nnp_tun_rx_batch_item {
+	const u8 *data;
+	u32 w1;
+	u32 m3;
+	u16 len;
+	u16 buf_id;
+	u16 sync_len64;
+	u8  src_hw_port;
+	u8  hw_csum_ok;
+	u8  l2_extra_off;
+};
+
+struct nnp_tun_rx_scratch {
+	struct nnp_tun_rx_batch_item items[NNP_TUN_XDP_BATCH_MAX];
+	u16 ring_idx[NNP_TUN_XDP_BATCH_MAX];
+	u16 repost_ids[NNP_TUN_XDP_BATCH_MAX];
+	u8  consumed[NNP_TUN_XDP_BATCH_MAX];
+};
+
 struct nnp_kmod_priv {
 	/*
 	 * CRITICAL (`CP-DBG-01`): `base` MUST reside at offset 0 so
@@ -795,7 +817,61 @@ struct nnp_kmod_priv {
 	bool rx_irq_fired[3];
 	bool rx_irq_masked[3];
 	u32  rx_hot_mask[3];
+	bool rx_dcache_batch_ok;
+	struct page_frag_cache rx_tun_pfrag[3];
+	struct nnp_tun_rx_scratch rx_tun_scratch[3];
 };
+
+static inline void nnp_arm64_dcache_inval_nosync(const void *va, size_t len)
+{
+#ifdef CONFIG_ARM64
+	unsigned long start = (unsigned long)va;
+	unsigned long end = start + len;
+
+	if (unlikely(!len))
+		return;
+	if (start & 63UL) {
+		unsigned long aligned = start & ~63UL;
+
+		asm volatile("dc civac, %0" :: "r"(aligned) : "memory");
+		start = aligned + 64UL;
+	}
+	if (start < end && (end & 63UL)) {
+		unsigned long aligned = end & ~63UL;
+
+		asm volatile("dc civac, %0" :: "r"(aligned) : "memory");
+		end = aligned;
+	}
+	for (; start < end; start += 64UL)
+		asm volatile("dc ivac, %0" :: "r"(start) : "memory");
+#else
+	(void)va;
+	(void)len;
+#endif
+}
+
+static inline void nnp_arm64_dcache_clean_nosync(const void *va, size_t len)
+{
+#ifdef CONFIG_ARM64
+	unsigned long start = (unsigned long)va & ~63UL;
+	unsigned long end = (unsigned long)va + len;
+
+	if (unlikely(!len))
+		return;
+	for (; start < end; start += 64UL)
+		asm volatile("dc cvac, %0" :: "r"(start) : "memory");
+#else
+	(void)va;
+	(void)len;
+#endif
+}
+
+static inline void nnp_arm64_dcache_sync(void)
+{
+#ifdef CONFIG_ARM64
+	asm volatile("dsb sy" ::: "memory");
+#endif
+}
 
 struct nnp_soe_tx_desc {
 	dma_addr_t dma;
@@ -959,14 +1035,6 @@ u32 nnp_flow_offload_evict_roam_locked(struct nnp_kmod_priv *vpriv,
 				       u16 wcid_hint12, bool flush_all);
 u16 nnp_ctl_lookup_client_plcr(const struct nnp_kmod_priv *vpriv,
 			       const u8 *src_mac, const u8 *dst_mac);
-bool nnp_ctl_tun_v2_rx_hook(struct nnp_kmod_priv *vpriv, struct sk_buff *skb,
-			    bool hw_fakeip_hit, u32 m3);
-bool nnp_ctl_tun_v2_is_fakeip_v4(const struct nnp_kmod_priv *vpriv,
-				 __be32 dst_ip);
-bool nnp_ctl_tun_v2_is_fakeip_v6(const struct nnp_kmod_priv *vpriv,
-				 const struct in6_addr *dst_ip);
-void nnp_ctl_tun_v2_debugfs_show(struct seq_file *m,
-				 const struct nnp_kmod_priv *vpriv);
 int nnp_flow_offload_debugfs_show(struct seq_file *m,
 				  struct nnp_kmod_priv *vpriv);
 u32 nnp_kmod_flush_pon_l2b_locked(struct nnp_kmod_priv *vpriv);
